@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.MessagingStyle
 import androidx.core.app.Person
+import com.firestream.chat.BuildConfig
 import com.firestream.chat.MainActivity
 import com.firestream.chat.R
 import com.firestream.chat.data.call.CallNotificationManager
@@ -15,6 +16,7 @@ import com.firestream.chat.data.call.CallService
 import com.firestream.chat.data.call.CallStateHolder
 import com.firestream.chat.data.local.PreferencesDataStore
 import com.firestream.chat.data.repository.DECRYPT_ERROR_PLACEHOLDER
+import com.firestream.chat.data.worker.UpdateCheckWorker
 import com.firestream.chat.domain.model.CallLogType
 import com.firestream.chat.domain.model.ChatType
 import com.firestream.chat.domain.model.Message
@@ -67,6 +69,14 @@ class FCMService : FirebaseMessagingService() {
         super.onMessageReceived(message)
 
         val data = message.data
+
+        // Handle release-update poke (verifies manifest directly from GitHub).
+        if (data["type"] == UpdateCheckWorker.PUSH_TYPE_APP_UPDATE) {
+            if (UpdateCheckWorker.shouldTriggerCheckForPush(data, BuildConfig.VERSION_CODE)) {
+                UpdateCheckWorker.enqueuePushCheck(applicationContext)
+            }
+            return
+        }
 
         // Handle incoming call push
         if (data["type"] == "incoming_call") {

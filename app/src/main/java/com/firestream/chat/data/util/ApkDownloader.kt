@@ -55,6 +55,27 @@ class ApkDownloader @Inject constructor(
         }
 
         var resumeFrom = if (target.exists()) target.length() else 0L
+        var digest = MessageDigest.getInstance("SHA-256")
+
+        // If a file already exists on disk (partial or already-complete from an earlier
+        // run), hash it once up front. If it already matches the expected SHA-256 we
+        // short-circuit to Done without sending an HTTP Range request that would trigger
+        // 416 Range Not Satisfiable and wipe the valid APK.
+        if (resumeFrom > 0) {
+            FileInputStream(target).use { existing ->
+                val seedBuf = ByteArray(BUFFER_SIZE)
+                while (true) {
+                    val n = existing.read(seedBuf)
+                    if (n == -1) break
+                    digest.update(seedBuf, 0, n)
+                }
+            }
+            val existingSha = (digest.clone() as MessageDigest).digest().toHexString()
+            if (existingSha.equals(update.sha256, ignoreCase = true)) {
+                emit(DownloadProgress.Done(target))
+                return@flow
+            }
+        }
 
         val requestBuilder = Request.Builder().url(update.apkUrl)
         if (resumeFrom > 0) {
@@ -63,8 +84,8 @@ class ApkDownloader @Inject constructor(
 
         try {
             okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-                // 416 — server says we already have the whole file (or our partial is too long).
-                // Wipe and tell the caller to retry; safer than guessing.
+                // 416 — our partial file is longer than the remote object (or stale).
+                // Wipe and tell the caller to retry cleanly from byte 0.
                 if (response.code == 416) {
                     target.delete()
                     emit(DownloadProgress.Failed("Partial file invalid — please retry"))
@@ -79,6 +100,7 @@ class ApkDownloader @Inject constructor(
                 if (resumeFrom > 0 && response.code == 200) {
                     target.delete()
                     resumeFrom = 0L
+                    digest = MessageDigest.getInstance("SHA-256")
                 }
 
                 val body = response.body
@@ -89,20 +111,6 @@ class ApkDownloader @Inject constructor(
 
                 val remaining = body.contentLength().takeIf { it > 0 } ?: -1L
                 val total = if (remaining > 0) resumeFrom + remaining else -1L
-
-                val digest = MessageDigest.getInstance("SHA-256")
-
-                // Seed the digest by re-hashing the bytes already on disk.
-                if (resumeFrom > 0) {
-                    FileInputStream(target).use { existing ->
-                        val seedBuf = ByteArray(BUFFER_SIZE)
-                        while (true) {
-                            val n = existing.read(seedBuf)
-                            if (n == -1) break
-                            digest.update(seedBuf, 0, n)
-                        }
-                    }
-                }
 
                 var downloaded = resumeFrom
                 var lastEmitted = downloaded

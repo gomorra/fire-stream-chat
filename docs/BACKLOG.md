@@ -21,6 +21,13 @@ It is not a feature gap and not tech debt — it is an unfinished check, and it 
 here because a cloud agent has no other way to learn that the work is not fully done.
 Delete an item once it has been verified (or once a fix for what the check found ships).
 
+### Push-triggered app updates & auto-download hardening (2026-11-30)
+
+App-side topic subscription (`app_updates_<flavor>`), `FCMService` poke handling, `ApkDownloader` pre-download SHA-256 short-circuit, `ApkDownloadWorker` network retries + background notification fallback, `AppUpdateRepositoryImpl` stale-installed filtering, and `scripts/send-update-push.mjs` are all covered by JVM/Robolectric/Node tests. One-time setup & hardware check remaining:
+
+1. Create a minimal Google Cloud service account with only **Firebase Cloud Messaging API Admin** (`roles/firebasecloudmessaging.admin`) and save its JSON key as GitHub Actions secret `FCM_SERVICE_ACCOUNT_JSON` (see `docs/RELEASING.md`) to activate instant push delivery on future releases.
+2. On a phone with `v2.3.0+` and *Auto-download updates on Wi-Fi* enabled, cut the next release and confirm the phone receives the `app_update` push, downloads in the background with a progress notification, posts *Update ready*, and clears the Settings row cleanly after installing from the notification.
+
 ### Reliable background backups, Wi-Fi enforcement, and resumability (2026-11-27)
 
 `docs/plans/done/backup-reliability.md`. JVM and Robolectric tests cover the resumable `keyGen` ledger, bounded 3× parallelism, live constraint replacement, foreground `BackupWorker` promotion/fallback, `BackupViewModel`, and `BackupScreen` UI states. Verify on hardware:

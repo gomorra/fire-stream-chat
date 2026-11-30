@@ -132,6 +132,18 @@ class ApkDownloaderTest {
     }
 
     @Test
+    fun `already-complete valid APK on disk returns Done without hitting network`() = runTest {
+        apkFile().parentFile!!.mkdirs()
+        apkFile().writeBytes(apkBytes)
+
+        val emissions = downloader.download(update()).toList()
+
+        assertEquals(listOf(DownloadProgress.Done(apkFile())), emissions)
+        assertEquals("Should not make any HTTP request when APK is already complete", 0, server.requestCount)
+        assertTrue("Valid APK must remain on disk", apkFile().exists())
+    }
+
+    @Test
     fun `416 deletes partial and emits Failed`() = runTest {
         val prefixLen = apkBytes.size / 2
         apkFile().parentFile!!.mkdirs()

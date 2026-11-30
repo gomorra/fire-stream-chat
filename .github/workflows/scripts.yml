@@ -30,4 +30,5 @@ jobs:
       - name: Syntax check and run script tests
         run: |
           node --check scripts/scrub-plaintext.mjs
+          node --check scripts/send-update-push.mjs
           node --test scripts/*.test.mjs

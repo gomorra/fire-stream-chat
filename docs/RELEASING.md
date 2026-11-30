@@ -55,8 +55,9 @@ Settings → Secrets and variables → Actions → New repository secret:
 | `RELEASE_KEY_PASSWORD` | Key password |
 | `GOOGLE_SERVICES_JSON_B64` | Base64-encoded contents of `app/google-services.json` (`base64 -w 0 app/google-services.json`). Required because the file is gitignored and the Firebase Gradle plugin fails the build without it. |
 | `KLIPY_API_KEY` | The KLIPY app key from the Partner Panel. Optional. A release built without it has no GIFs tab and no online stickers. |
+| `FCM_SERVICE_ACCOUNT_JSON` | Optional. Google Cloud service account JSON (raw or base64-encoded) with only **Firebase Cloud Messaging API Admin** (`roles/firebasecloudmessaging.admin`) permission. When set, `release-apk.yml` sends a normal-priority data-only FCM poke to `app_updates_<flavor>` right after publishing the release so installs check for the update immediately instead of waiting up to 24 hours. |
 
-The first five are required. The KLIPY key ends up inside the APK, where it can be read out.
+The first five are required. The KLIPY key ends up inside the APK, where it can be read out. `FCM_SERVICE_ACCOUNT_JSON` stays strictly in GitHub Actions and never touches the APK.
 
 ## Local release builds
 

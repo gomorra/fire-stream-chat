@@ -28,6 +28,7 @@ import com.firestream.chat.data.worker.UpdateCheckWorker
 import com.firestream.chat.di.ApplicationScope
 import com.firestream.chat.di.FlavorBootstrap
 import com.firestream.chat.domain.repository.AuthRepository
+import com.google.firebase.messaging.FirebaseMessaging
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -81,6 +82,9 @@ class FireStreamApp : Application(), Configuration.Provider, ImageLoaderFactory 
 
     @Inject
     lateinit var preferencesDataStore: dagger.Lazy<PreferencesDataStore>
+
+    @Inject
+    lateinit var firebaseMessaging: dagger.Lazy<FirebaseMessaging>
 
     @Inject
     @ApplicationScope
@@ -146,8 +150,21 @@ class FireStreamApp : Application(), Configuration.Provider, ImageLoaderFactory 
         announceCallVideoLine()
         syncPendingStickerPacks()
         scheduleUpdateCheck()
+        subscribeToAppUpdateTopic()
         scheduleMediaBackfill()
         reconcileScheduledBackup()
+    }
+
+    private fun subscribeToAppUpdateTopic() {
+        val topic = UpdateCheckWorker.topicForFlavor(BuildConfig.FLAVOR)
+        runCatching {
+            firebaseMessaging.get().subscribeToTopic(topic)
+                .addOnFailureListener { e ->
+                    Log.w("FireStreamApp", "subscribeToTopic($topic) failed", e)
+                }
+        }.onFailure { e ->
+            Log.w("FireStreamApp", "subscribeToAppUpdateTopic($topic) failed", e)
+        }
     }
 
     private fun reconcileScheduledBackup() {

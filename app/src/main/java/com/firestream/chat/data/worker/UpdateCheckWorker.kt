@@ -7,7 +7,12 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.hilt.work.HiltWorker
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.firestream.chat.MainActivity
 import com.firestream.chat.data.local.PreferencesDataStore
@@ -92,7 +97,51 @@ class UpdateCheckWorker @AssistedInject constructor(
 
     companion object {
         const val UNIQUE_NAME = "app_update_check"
+        const val UNIQUE_PUSH_NAME = "app_update_check_push"
+        const val PUSH_TYPE_APP_UPDATE = "app_update"
+        const val PUSH_KEY_VERSION_CODE = "versionCode"
         private const val CHANNEL_ID = "fire_stream_app_updates"
         private const val NOTIF_ID = 0xFC_5A_DE
+
+        /** Flavor-scoped FCM topic subscribed to on startup for instant release pokes. */
+        fun topicForFlavor(flavor: String): String = "app_updates_$flavor"
+
+        /**
+         * Returns `true` when an FCM data payload is an `app_update` poke for a
+         * version newer than [installedVersionCode] (or without a `versionCode` hint).
+         * The worker still fetches and verifies the manifest from GitHub directly —
+         * push payloads are never trusted for download URLs or hashes.
+         */
+        internal fun shouldTriggerCheckForPush(
+            data: Map<String, String>,
+            installedVersionCode: Int,
+        ): Boolean {
+            if (data["type"] != PUSH_TYPE_APP_UPDATE) return false
+            val rawCode = data[PUSH_KEY_VERSION_CODE]?.trim()
+            if (rawCode.isNullOrEmpty()) return true
+            val remoteCode = rawCode.toIntOrNull() ?: return false
+            return remoteCode > installedVersionCode
+        }
+
+        /**
+         * Enqueues a one-time manifest check right after an `app_update` FCM push.
+         * Uses `NetworkType.CONNECTED` because the JSON manifest is ~1 KB; if
+         * auto-download is enabled, `UpdateCheckWorker` still constrains the APK
+         * download itself to Wi-Fi (`UNMETERED`).
+         */
+        fun enqueuePushCheck(context: Context) {
+            val request = OneTimeWorkRequestBuilder<UpdateCheckWorker>()
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UNIQUE_PUSH_NAME,
+                ExistingWorkPolicy.KEEP,
+                request,
+            )
+        }
     }
 }

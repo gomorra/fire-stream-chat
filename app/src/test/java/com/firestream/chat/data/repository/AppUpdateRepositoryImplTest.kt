@@ -20,6 +20,7 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -171,12 +172,41 @@ class AppUpdateRepositoryImplTest {
         }
 
         val result = AppUpdateRepositoryImpl.translate(
-            workInfo(WorkInfo.State.SUCCEEDED, outputData = output), cacheDir
+            workInfo(WorkInfo.State.SUCCEEDED, outputData = output),
+            cacheDir,
+            installedVersionCode = 100,
         )
 
         assertTrue(result is DownloadProgress.Done)
         val done = result as DownloadProgress.Done
         assertEquals(expectedFile, done.apkFile)
+    }
+
+    @Test
+    fun `translate SUCCEEDED with already-installed versionCode returns null`() {
+        val output = Data.Builder()
+            .putString(KEY_VERSION_NAME, "2.2.2")
+            .putInt(KEY_VERSION_CODE, 500)
+            .build()
+        File(cacheDir, "apk_updates/firestream-v2.2.2-500.apk").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(64))
+        }
+
+        assertNull(
+            AppUpdateRepositoryImpl.translate(
+                workInfo(WorkInfo.State.SUCCEEDED, outputData = output),
+                cacheDir,
+                installedVersionCode = 500,
+            )
+        )
+        assertNull(
+            AppUpdateRepositoryImpl.translate(
+                workInfo(WorkInfo.State.SUCCEEDED, outputData = output),
+                cacheDir,
+                installedVersionCode = 501,
+            )
+        )
     }
 
     @Test
@@ -187,7 +217,9 @@ class AppUpdateRepositoryImplTest {
             .build()
 
         val result = AppUpdateRepositoryImpl.translate(
-            workInfo(WorkInfo.State.SUCCEEDED, outputData = output), cacheDir
+            workInfo(WorkInfo.State.SUCCEEDED, outputData = output),
+            cacheDir,
+            installedVersionCode = 100,
         )
 
         assertEquals(DownloadProgress.Failed("Update file expired — please retry"), result)
@@ -205,7 +237,9 @@ class AppUpdateRepositoryImplTest {
         }
 
         val result = AppUpdateRepositoryImpl.translate(
-            workInfo(WorkInfo.State.SUCCEEDED, outputData = output), cacheDir
+            workInfo(WorkInfo.State.SUCCEEDED, outputData = output),
+            cacheDir,
+            installedVersionCode = 100,
         )
 
         assertEquals(DownloadProgress.Failed("Update file expired — please retry"), result)

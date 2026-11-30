@@ -1,5 +1,6 @@
 package com.firestream.chat.data.worker
 
+import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -50,6 +51,8 @@ class ApkDownloadWorker @AssistedInject constructor(
 
     private var channelCreated = false
 
+    override suspend fun getForegroundInfo(): ForegroundInfo = buildForegroundInfo(0L, -1L)
+
     override suspend fun doWork(): Result = try {
         runDownload()
     } catch (e: CancellationException) {
@@ -75,61 +78,93 @@ class ApkDownloadWorker @AssistedInject constructor(
         }
 
         // Try to promote to foreground service so the OS doesn't kill us during
-        // Doze or backgrounding. If FGS start is rejected, we fall back to a
-        // regular background worker — the download still completes.
+        // Doze or backgrounding. If Android 12+ rejects FGS start from the
+        // background, degrade to a regular background worker and still post
+        // progress via NotificationManager so the download remains visible.
         var fgsActive = tryPromoteForeground(0L, -1L)
-
-        var terminal: DownloadProgress = DownloadProgress.Failed("No progress emitted")
-        apkDownloader.download(update).collect { progress ->
-            terminal = progress
-            if (progress is DownloadProgress.InProgress) {
-                setProgress(workDataOf(
-                    KEY_BYTES to progress.bytesDownloaded,
-                    KEY_TOTAL to progress.totalBytes
-                ))
-                if (fgsActive) {
-                    fgsActive = tryPromoteForeground(progress.bytesDownloaded, progress.totalBytes)
-                }
-            }
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (!fgsActive) {
+            nm?.notify(NOTIF_ID, buildProgressNotification(0L, -1L))
         }
-        return when (val t = terminal) {
-            is DownloadProgress.Done -> {
-                postInstallReadyNotification(t.apkFile)
-                Result.success(workDataOf(
-                    KEY_VERSION_CODE to update.versionCode,
-                    KEY_VERSION_NAME to update.versionName
-                ))
-            }
-            is DownloadProgress.Failed -> {
-                // On the first checksum mismatch the downloader has already
-                // wiped the partial file; let WorkManager retry once with
-                // backoff so a stale-CDN or mid-write-truncation case
-                // self-heals before we surface a hard error to the user.
-                val isChecksumMismatch = t.message.startsWith("Checksum mismatch")
-                if (isChecksumMismatch && runAttemptCount < 1) {
-                    Result.retry()
-                } else if (isChecksumMismatch) {
-                    Result.failure(workDataOf(
-                        KEY_FAILURE_MESSAGE to "Update file is corrupt — please report to the team"
+        var installReadyPosted = false
+        var lastNotifiedKey: String? = null
+
+        return try {
+            var terminal: DownloadProgress = DownloadProgress.Failed("No progress emitted")
+            apkDownloader.download(update).collect { progress ->
+                terminal = progress
+                if (progress is DownloadProgress.InProgress) {
+                    setProgress(workDataOf(
+                        KEY_BYTES to progress.bytesDownloaded,
+                        KEY_TOTAL to progress.totalBytes
                     ))
-                } else {
-                    Result.failure(workDataOf(KEY_FAILURE_MESSAGE to t.message))
+                    val key = progressNotificationKey(progress.bytesDownloaded, progress.totalBytes)
+                    if (key != lastNotifiedKey) {
+                        lastNotifiedKey = key
+                        if (fgsActive) {
+                            fgsActive = tryPromoteForeground(progress.bytesDownloaded, progress.totalBytes)
+                            if (!fgsActive) {
+                                nm?.notify(
+                                    NOTIF_ID,
+                                    buildProgressNotification(progress.bytesDownloaded, progress.totalBytes),
+                                )
+                            }
+                        } else {
+                            nm?.notify(
+                                NOTIF_ID,
+                                buildProgressNotification(progress.bytesDownloaded, progress.totalBytes),
+                            )
+                        }
+                    }
                 }
             }
-            is DownloadProgress.InProgress -> Result.failure(
-                workDataOf(KEY_FAILURE_MESSAGE to "Download ended without completion")
-            )
+            when (val t = terminal) {
+                is DownloadProgress.Done -> {
+                    postInstallReadyNotification(t.apkFile)
+                    installReadyPosted = true
+                    Result.success(workDataOf(
+                        KEY_VERSION_CODE to update.versionCode,
+                        KEY_VERSION_NAME to update.versionName
+                    ))
+                }
+                is DownloadProgress.Failed -> {
+                    // Checksum mismatch or invalid partial: downloader already wiped the
+                    // corrupt file, so retry once cleanly before failing.
+                    val isChecksumMismatch = t.message.startsWith("Checksum mismatch")
+                    val isInvalidPartial = t.message.startsWith("Partial file invalid")
+                    when {
+                        isChecksumMismatch && runAttemptCount < 1 -> Result.retry()
+                        isChecksumMismatch -> Result.failure(workDataOf(
+                            KEY_FAILURE_MESSAGE to "Update file is corrupt — please report to the team"
+                        ))
+                        isInvalidPartial && runAttemptCount < 1 -> Result.retry()
+                        isRetryableNetworkFailure(t.message) && runAttemptCount < MAX_NETWORK_RETRY_ATTEMPTS ->
+                            Result.retry()
+                        else -> Result.failure(workDataOf(KEY_FAILURE_MESSAGE to t.message))
+                    }
+                }
+                is DownloadProgress.InProgress -> Result.failure(
+                    workDataOf(KEY_FAILURE_MESSAGE to "Download ended without completion")
+                )
+            }
+        } finally {
+            if (!fgsActive && !installReadyPosted) {
+                nm?.cancel(NOTIF_ID)
+            }
         }
     }
 
     private suspend fun tryPromoteForeground(bytes: Long, total: Long): Boolean =
         tryPromoteForeground(TAG, buildForegroundInfo(bytes, total))
 
-    private fun buildForegroundInfo(bytes: Long, total: Long): ForegroundInfo {
+    private fun buildForegroundInfo(bytes: Long, total: Long): ForegroundInfo =
+        dataSyncForegroundInfo(NOTIF_ID, buildProgressNotification(bytes, total))
+
+    private fun buildProgressNotification(bytes: Long, total: Long): Notification {
         ensureChannel()
         val indeterminate = total <= 0L
-        val percent = if (!indeterminate) ((bytes * 100) / total).toInt() else 0
-        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+        val percent = if (!indeterminate) ((bytes * 100) / total).toInt().coerceIn(0, 100) else 0
+        return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Downloading update")
             .setContentText(progressText(bytes, total))
@@ -138,7 +173,6 @@ class ApkDownloadWorker @AssistedInject constructor(
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOnlyAlertOnce(true)
             .build()
-        return dataSyncForegroundInfo(NOTIF_ID, notif)
     }
 
     private fun postInstallReadyNotification(apkFile: File) {
@@ -197,5 +231,25 @@ class ApkDownloadWorker @AssistedInject constructor(
         private const val CHANNEL_ID = "fire_stream_app_updates"
         private const val NOTIF_ID = 0xFC_5A_DF
         private const val REQUEST_INSTALL = 0xFC_5A_E0
+        internal const val MAX_NETWORK_RETRY_ATTEMPTS = 3
+
+        internal fun progressNotificationKey(bytes: Long, total: Long): String =
+            if (total > 0L) "p:${((bytes * 100) / total).toInt().coerceIn(0, 100)}"
+            else "mb:${bytes / (1024L * 1024L)}"
+
+        internal fun isRetryableNetworkFailure(message: String): Boolean {
+            if (message == "Invalid update manifest" || message == "Empty download response") {
+                return false
+            }
+            if (message.startsWith("Checksum mismatch") || message.startsWith("Partial file invalid")) {
+                return false
+            }
+            val httpMatch = Regex("""HTTP (\d{3})""").find(message)
+            if (httpMatch != null) {
+                val code = httpMatch.groupValues[1].toIntOrNull() ?: return false
+                return code == 408 || code == 429 || code >= 500
+            }
+            return true
+        }
     }
 }

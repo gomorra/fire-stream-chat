@@ -108,7 +108,7 @@ class AppUpdateRepositoryImpl @Inject constructor(
         WorkManager.getInstance(context)
             .getWorkInfosForUniqueWorkFlow(WORK_APK_DOWNLOAD)
             .mapNotNull { it.firstOrNull() }
-            .map { wi -> translate(wi, context.cacheDir) }
+            .mapNotNull { wi -> translate(wi, context.cacheDir) }
             .distinctUntilChanged()
 
     companion object {
@@ -127,12 +127,18 @@ class AppUpdateRepositoryImpl @Inject constructor(
          * from `wi.outputData` so the same flow rehydrates a download started in a
          * prior VM lifetime.
          *
-         * On `SUCCEEDED`, stats the APK file: cache eviction between the worker
-         * finishing and the user reopening Settings is real on low-storage devices,
-         * and we don't want the row to claim "Update ready" pointing at a deleted
-         * file.
+         * On `SUCCEEDED`:
+         * - Ignores outputs for versions already installed (`versionCode <= installedVersionCode`),
+         *   which happen when the user installed via the "Update ready" notification instead of
+         *   Settings (`installUpdate()` never ran to prune `WORK_APK_DOWNLOAD`).
+         * - Stats the APK file so cache eviction between the worker finishing and the user
+         *   reopening Settings never claims "Update ready" for a deleted file.
          */
-        internal fun translate(wi: WorkInfo, cacheDir: File): DownloadProgress = when (wi.state) {
+        internal fun translate(
+            wi: WorkInfo,
+            cacheDir: File,
+            installedVersionCode: Int = BuildConfig.VERSION_CODE,
+        ): DownloadProgress? = when (wi.state) {
             WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED ->
                 DownloadProgress.InProgress(0L, -1L)
             WorkInfo.State.RUNNING -> DownloadProgress.InProgress(
@@ -142,11 +148,15 @@ class AppUpdateRepositoryImpl @Inject constructor(
             WorkInfo.State.SUCCEEDED -> {
                 val versionName = wi.outputData.getString(KEY_VERSION_NAME).orEmpty()
                 val versionCode = wi.outputData.getInt(KEY_VERSION_CODE, 0)
-                val file = File(cacheDir, "apk_updates/firestream-v$versionName-$versionCode.apk")
-                if (file.exists() && file.length() > 0) {
-                    DownloadProgress.Done(file)
+                if (versionCode <= installedVersionCode) {
+                    null
                 } else {
-                    DownloadProgress.Failed("Update file expired — please retry")
+                    val file = File(cacheDir, "apk_updates/firestream-v$versionName-$versionCode.apk")
+                    if (file.exists() && file.length() > 0) {
+                        DownloadProgress.Done(file)
+                    } else {
+                        DownloadProgress.Failed("Update file expired — please retry")
+                    }
                 }
             }
             WorkInfo.State.FAILED -> DownloadProgress.Failed(

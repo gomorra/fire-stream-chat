@@ -2,6 +2,18 @@
 
 All notable changes to FireStream Chat. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); each section is headed by the SemVer `versionName` shipped on that merge day (e.g. `## [1.2.3] — 2026-04-24`). Bump rule: `feat:` → minor, `fix:` → patch, `feat!:` / `BREAKING CHANGE:` → major. `versionCode` is derived from `git rev-list --count HEAD`.
 
+## [UNRELEASED] [2.3.0] — 2026-11-30
+
+### Added
+
+- **Instant push-triggered app update notifications.** Installs now subscribe to a flavor-scoped FCM topic (`app_updates_firebase` / `app_updates_pocketbase`) on startup, and `release-apk.yml` sends a lightweight normal-priority `app_update` poke (`scripts/send-update-push.mjs`, gated on optional `FCM_SERVICE_ACCOUNT_JSON`) after publishing a GitHub Release. Receiving the push triggers an immediate manifest check against GitHub (never trusting push payloads for URLs or hashes) so users get notified or start auto-downloading on Wi-Fi right away instead of waiting up to 24 hours; the 24-hour periodic `UpdateCheckWorker` stays as a fallback.
+
+### Fixed
+
+- **Already-downloaded APK deleted 24 hours later (HTTP 416).** When auto-download fetched a release APK and it wasn't installed before the next daily check, `ApkDownloader` sent a `Range` header past EOF, received HTTP 416, and wiped the valid APK. `ApkDownloader` now verifies an existing file's SHA-256 up front and short-circuits to `Done` without hitting the network.
+- **Background APK download retries and progress notification fallback.** `ApkDownloadWorker` now retries transient network errors up to 3 times (resuming from the saved partial file) instead of failing permanently on the first drop, overrides `getForegroundInfo()`, and falls back to `NotificationManager` progress updates when Android 12+ refuses background foreground-service promotion.
+- **Stale "Update ready" row after installing via notification.** Tapping the *Update ready* notification installs without pruning `WORK_APK_DOWNLOAD`; `AppUpdateRepositoryImpl.translate()` now ignores `SUCCEEDED` work outputs whose `versionCode` is already installed (`<= BuildConfig.VERSION_CODE`).
+
 ## [2.2.2] — 2026-11-30
 
 ### Fixed

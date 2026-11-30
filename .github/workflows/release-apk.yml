@@ -255,6 +255,7 @@ jobs:
 
           version_code=$(git rev-list --count HEAD)
           published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
 
           # Extract release notes for this version from CHANGELOG.md.
           notes=$(awk -v v="$VERSION" '
@@ -326,3 +327,30 @@ jobs:
           files: |
             release-artifacts/firestream-*.apk
             release-artifacts/latest-*.json
+
+      - name: Notify installs via FCM topic
+        continue-on-error: true
+        env:
+          FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.stage.outputs.version_code }}
+          BUILD_FIREBASE: ${{ steps.meta.outputs.build_firebase }}
+          BUILD_POCKETBASE: ${{ steps.meta.outputs.build_pocketbase }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FCM_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "::notice::FCM_SERVICE_ACCOUNT_JSON secret is not set — skipping instant update push. See docs/RELEASING.md."
+            exit 0
+          fi
+          if [ "$BUILD_FIREBASE" = "true" ]; then
+            node scripts/send-update-push.mjs \
+              --flavor firebase \
+              --version-code "$VERSION_CODE" \
+              --version-name "$VERSION"
+          fi
+          if [ "$BUILD_POCKETBASE" = "true" ]; then
+            node scripts/send-update-push.mjs \
+              --flavor pocketbase \
+              --version-code "$VERSION_CODE" \
+              --version-name "$VERSION"
+          fi
