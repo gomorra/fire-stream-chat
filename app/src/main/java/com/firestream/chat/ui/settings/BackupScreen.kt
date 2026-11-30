@@ -236,9 +236,9 @@ fun BackupScreenContent(
                 )
                 Text(
                     text = if (uiState.status.allowMobileData) {
-                        "Runs automatically on Wi-Fi or mobile data while charging."
+                        "Runs automatically on Wi-Fi or mobile data when battery isn't low."
                     } else {
-                        "Runs automatically on Wi-Fi while charging."
+                        "Runs automatically on Wi-Fi when battery isn't low."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -616,7 +616,7 @@ private fun PassphraseDialog(
                             onSelect = { selectedFrequency = it },
                         )
                         Text(
-                            text = "Runs automatically on Wi-Fi while charging.",
+                            text = "Runs automatically on Wi-Fi when battery isn't low.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -681,8 +681,8 @@ internal fun formatBackupScheduleSummary(
     val networkLabel = if (allowMobileData) "Wi-Fi or mobile data" else "Wi-Fi"
     return when (frequency) {
         BackupFrequency.OFF -> "Auto-backup: Off"
-        BackupFrequency.DAILY -> "Auto-backup: Daily · $networkLabel & charging"
-        BackupFrequency.WEEKLY -> "Auto-backup: Weekly · $networkLabel & charging"
+        BackupFrequency.DAILY -> "Auto-backup: Daily · $networkLabel"
+        BackupFrequency.WEEKLY -> "Auto-backup: Weekly · $networkLabel"
     }
 }
 

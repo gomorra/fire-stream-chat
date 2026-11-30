@@ -73,7 +73,7 @@ class BackupScreensUiTest {
         }
 
         composeRule.onNodeWithText("All legacy media backed up ✓").assertIsDisplayed()
-        composeRule.onNodeWithText("Auto-backup: Daily · Wi-Fi & charging").assertIsDisplayed()
+        composeRule.onNodeWithText("Auto-backup: Daily · Wi-Fi").assertIsDisplayed()
         composeRule.onNodeWithText("Change Backup Passphrase").assertIsDisplayed()
         composeRule.onNodeWithTag("passphrase_input").performTextInput("correct horse battery staple")
         composeRule.onNodeWithTag("passphrase_confirm_input").performTextInput("correct horse battery staple")
@@ -248,8 +248,8 @@ class BackupScreensUiTest {
             }
         }
 
-        composeRule.onNodeWithText("Auto-backup: Daily · Wi-Fi or mobile data & charging").assertIsDisplayed()
-        composeRule.onNodeWithText("Runs automatically on Wi-Fi or mobile data while charging.").assertIsDisplayed()
+        composeRule.onNodeWithText("Auto-backup: Daily · Wi-Fi or mobile data").assertIsDisplayed()
+        composeRule.onNodeWithText("Runs automatically on Wi-Fi or mobile data when battery isn't low.").assertIsDisplayed()
     }
 
     @Test

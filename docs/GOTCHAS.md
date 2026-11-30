@@ -484,6 +484,8 @@ developer machine, and (c) likely to recur. Named, structural conventions belong
   an SDK below 34, where it does not exist: recording the call throws `NoSuchMethodError`.
 - **Every `@Inject` field on `FireStreamApp` must be `dagger.Lazy<T>` because `:restart` has no `FirebaseInitProvider`.**
   `RestartActivity` runs in `android:process=":restart"` to restart the main process after a backup DB swap. Android still instantiates `FireStreamApp` in `:restart`, and `Hilt_FireStreamApp.onCreate()` runs `hiltInternalInject()` *before* `FireStreamApp.onCreate()` can return early on `getProcessName().endsWith(":restart")`. Because `FirebaseInitProvider` only runs in the main process, any eager `@Inject` field that transitively touches Firebase crashes `:restart` with `Default FirebaseApp is not initialized in this process com.firestream.chat:restart` and leaves `RestoreBackupScreen` stuck on *"Restarting…"*. Enforced by `FireStreamAppRestartProcessTest` (2026-11-26).
+- **WorkManager `setRequiresCharging(true)` starves periodic jobs on phones with 80–85% battery protection.**
+  When OEM charge limits (e.g., Samsung *Protect battery* at 85% or Pixel *Limit to 80%*) halt charging before 100%, Android reports `BATTERY_STATUS_NOT_CHARGING` rather than `BATTERY_STATUS_FULL`, so `JobScheduler` / WorkManager treats `requiresCharging` as unmet for the entire overnight plug-in window. Use `setRequiresBatteryNotLow(true)` for lightweight periodic work (`BackupScheduler`), and note that changing constraints on an already-enqueued periodic job requires `ExistingPeriodicWorkPolicy.UPDATE` when the existing `WorkInfo.constraints` are stale — `KEEP` alone leaves upgraded installs stuck on the old constraint (2026-11-30).
 
 ## WebRTC / calls
 

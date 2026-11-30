@@ -2,10 +2,12 @@
 // Responsibility: Schedules, reconciles, observes, or cancels periodic and
 //   one-time manual encrypted cloud backups via WorkManager (`BackupWorker`).
 //   Enforces Wi-Fi (`UNMETERED`) by default or `CONNECTED` when mobile data is
-//   opted in, plus charging on periodic runs, and updates active manual jobs
-//   immediately when the user toggles mobile data.
+//   opted in, plus battery-not-low on periodic runs (never `requiresCharging`,
+//   which stalls on phones with 80–85% battery-protection charge caps), and
+//   updates active manual jobs immediately when the user toggles mobile data.
 // Collaborators: BackupManager (calls schedule/enqueueManual/cancel/observe),
-//   FireStreamApp (reconciles periodic schedule on startup with KEEP),
+//   FireStreamApp (reconciles periodic schedule on startup, migrating stale
+//   constraints via UPDATE and otherwise preserving timers with KEEP),
 //   WorkManager (injected via Provider to avoid circular init with FireStreamApp).
 // endregion
 
@@ -42,12 +44,42 @@ class BackupScheduler @Inject constructor(
         enqueuePeriodic(frequency, allowMobileData, ExistingPeriodicWorkPolicy.UPDATE)
     }
 
-    /** Startup reconciliation — keeps an already-scheduled job without resetting its timer. */
-    fun reconcile(frequency: BackupFrequency, allowMobileData: Boolean = false) {
-        enqueuePeriodic(frequency, allowMobileData, ExistingPeriodicWorkPolicy.KEEP)
+    /**
+     * Startup reconciliation — keeps an already-scheduled job without resetting
+     * its timer unless its stored WorkManager constraints are stale (e.g., an
+     * older install still carrying `requiresCharging = true`), in which case it
+     * migrates the job in place with [ExistingPeriodicWorkPolicy.UPDATE].
+     */
+    suspend fun reconcile(frequency: BackupFrequency, allowMobileData: Boolean = false) {
+        if (frequency == BackupFrequency.OFF) {
+            enqueuePeriodic(frequency, allowMobileData, ExistingPeriodicWorkPolicy.KEEP)
+            return
+        }
+        val expectedNetwork = networkTypeFor(allowMobileData)
+        val hasStaleConstraints = try {
+            withContext(Dispatchers.IO) {
+                workManagerProvider.get()
+                    .getWorkInfosForUniqueWork(BackupWorker.UNIQUE_NAME)
+                    .get()
+                    .orEmpty()
+                    .any { info ->
+                        info.state.isActivePeriodic() &&
+                            !matchesPeriodicConstraints(info.constraints, expectedNetwork)
+                    }
+            }
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            false
+        }
+        val policy = if (hasStaleConstraints) {
+            ExistingPeriodicWorkPolicy.UPDATE
+        } else {
+            ExistingPeriodicWorkPolicy.KEEP
+        }
+        enqueuePeriodic(frequency, allowMobileData, policy)
     }
 
-    /** Enqueues a user-triggered manual backup with network constraints (no charging requirement). */
+    /** Enqueues a user-triggered manual backup with network constraints. */
     fun enqueueManual(allowMobileData: Boolean = false, replaceExisting: Boolean = false) {
         val workManager = workManagerProvider.get()
         val constraints = Constraints.Builder()
@@ -131,7 +163,7 @@ class BackupScheduler @Inject constructor(
         }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(networkTypeFor(allowMobileData))
-            .setRequiresCharging(true)
+            .setRequiresBatteryNotLow(true)
             .build()
         val request = PeriodicWorkRequestBuilder<BackupWorker>(intervalHours, TimeUnit.HOURS)
             .setInitialDelay(INITIAL_DELAY_HOURS, TimeUnit.HOURS)
@@ -150,6 +182,19 @@ class BackupScheduler @Inject constructor(
 
         internal fun networkTypeFor(allowMobileData: Boolean): NetworkType =
             if (allowMobileData) NetworkType.CONNECTED else NetworkType.UNMETERED
+
+        internal fun matchesPeriodicConstraints(
+            actual: Constraints,
+            expectedNetwork: NetworkType,
+        ): Boolean =
+            actual.requiredNetworkType == expectedNetwork &&
+                !actual.requiresCharging() &&
+                actual.requiresBatteryNotLow()
+
+        private fun WorkInfo.State.isActivePeriodic(): Boolean =
+            this == WorkInfo.State.ENQUEUED ||
+                this == WorkInfo.State.BLOCKED ||
+                this == WorkInfo.State.RUNNING
 
         internal fun mapManualWorkState(infos: List<WorkInfo>?): ManualBackupWorkState {
             if (infos.isNullOrEmpty()) return ManualBackupWorkState.IDLE

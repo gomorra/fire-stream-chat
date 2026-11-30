@@ -1,6 +1,7 @@
 package com.firestream.chat.data.worker
 
 import androidx.concurrent.futures.CallbackToFutureAdapter
+import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -36,7 +37,7 @@ class BackupSchedulerTest {
     }
 
     @Test
-    fun `schedule DAILY enqueues 24h periodic work with Wi-Fi, charging, initial delay, and UPDATE policy`() {
+    fun `schedule DAILY enqueues 24h periodic work with Wi-Fi, battery-not-low, initial delay, and UPDATE policy`() {
         val requestSlot = slot<PeriodicWorkRequest>()
         scheduler.schedule(BackupFrequency.DAILY)
 
@@ -51,12 +52,13 @@ class BackupSchedulerTest {
         assertEquals(TimeUnit.HOURS.toMillis(24L), spec.intervalDuration)
         assertEquals(TimeUnit.HOURS.toMillis(1L), spec.initialDelay)
         assertEquals(NetworkType.UNMETERED, spec.constraints.requiredNetworkType)
-        assertTrue(spec.constraints.requiresCharging())
+        assertFalse(spec.constraints.requiresCharging())
+        assertTrue(spec.constraints.requiresBatteryNotLow())
         assertEquals(BackupWorker.TRIGGER_SCHEDULED, spec.input.getString(BackupWorker.KEY_TRIGGER))
     }
 
     @Test
-    fun `schedule DAILY with mobile data allowed uses CONNECTED network constraint`() {
+    fun `schedule DAILY with mobile data allowed uses CONNECTED network constraint and battery-not-low`() {
         val requestSlot = slot<PeriodicWorkRequest>()
         scheduler.schedule(BackupFrequency.DAILY, allowMobileData = true)
 
@@ -68,11 +70,23 @@ class BackupSchedulerTest {
             )
         }
         assertEquals(NetworkType.CONNECTED, requestSlot.captured.workSpec.constraints.requiredNetworkType)
-        assertTrue(requestSlot.captured.workSpec.constraints.requiresCharging())
+        assertFalse(requestSlot.captured.workSpec.constraints.requiresCharging())
+        assertTrue(requestSlot.captured.workSpec.constraints.requiresBatteryNotLow())
     }
 
     @Test
-    fun `reconcile WEEKLY uses KEEP policy and 7-day interval`() {
+    fun `reconcile WEEKLY uses KEEP policy when existing work already matches constraints`() = runTest {
+        val matchingConstraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .setRequiresBatteryNotLow(true)
+            .build()
+        val matchingInfo = mockk<WorkInfo> {
+            every { state } returns WorkInfo.State.ENQUEUED
+            every { constraints } returns matchingConstraints
+        }
+        every { workManager.getWorkInfosForUniqueWork(BackupWorker.UNIQUE_NAME) } returns
+            CallbackToFutureAdapter.getFuture { it.set(listOf(matchingInfo)); "matching" }
+
         val requestSlot = slot<PeriodicWorkRequest>()
         scheduler.reconcile(BackupFrequency.WEEKLY)
 
@@ -86,7 +100,37 @@ class BackupSchedulerTest {
         val spec = requestSlot.captured.workSpec
         assertEquals(TimeUnit.DAYS.toMillis(7L), spec.intervalDuration)
         assertEquals(NetworkType.UNMETERED, spec.constraints.requiredNetworkType)
-        assertTrue(spec.constraints.requiresCharging())
+        assertFalse(spec.constraints.requiresCharging())
+        assertTrue(spec.constraints.requiresBatteryNotLow())
+    }
+
+    @Test
+    fun `reconcile DAILY migrates stale charging-constrained work with UPDATE policy`() = runTest {
+        val staleConstraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .setRequiresCharging(true)
+            .build()
+        val staleInfo = mockk<WorkInfo> {
+            every { state } returns WorkInfo.State.ENQUEUED
+            every { constraints } returns staleConstraints
+        }
+        every { workManager.getWorkInfosForUniqueWork(BackupWorker.UNIQUE_NAME) } returns
+            CallbackToFutureAdapter.getFuture { it.set(listOf(staleInfo)); "stale" }
+
+        val requestSlot = slot<PeriodicWorkRequest>()
+        scheduler.reconcile(BackupFrequency.DAILY)
+
+        verify(exactly = 1) {
+            workManager.enqueueUniquePeriodicWork(
+                BackupWorker.UNIQUE_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                capture(requestSlot),
+            )
+        }
+        val spec = requestSlot.captured.workSpec
+        assertEquals(TimeUnit.HOURS.toMillis(24L), spec.intervalDuration)
+        assertFalse(spec.constraints.requiresCharging())
+        assertTrue(spec.constraints.requiresBatteryNotLow())
     }
 
     @Test
