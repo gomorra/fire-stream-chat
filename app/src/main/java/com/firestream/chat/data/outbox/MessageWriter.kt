@@ -24,6 +24,11 @@ import com.firestream.chat.data.remote.source.FileMetadata
 import com.firestream.chat.data.remote.source.MessageSource
 import com.firestream.chat.data.remote.source.StickerRef
 import com.firestream.chat.domain.model.Message
+import com.firestream.chat.domain.model.MessageType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -67,8 +72,25 @@ class MessageWriter internal constructor(
         if (!willEncrypt(target)) return null
         val peer = target.peerId ?: return null
         signalManager.ensureInitialized()
-        val envelopeJson = MessageEnvelope.fromMessage(message).encode()
+        val inlineB64 = readInlineThumbBase64(message)
+        val envelopeJson = MessageEnvelope.fromMessage(message, inlineThumbB64 = inlineB64).encode()
         return signalManager.encrypt(peer, envelopeJson)
+    }
+
+    private suspend fun readInlineThumbBase64(message: Message): String? {
+        if (message.type != MessageType.IMAGE) return null
+        val path = message.localThumbUri ?: return null
+        return withContext(Dispatchers.IO) {
+            val file = File(path)
+            if (!file.isFile || !file.canRead()) return@withContext null
+            val len = file.length()
+            if (len <= 0L || len > MAX_INLINE_THUMB_BYTES) return@withContext null
+            runCatching {
+                val bytes = file.readBytes()
+                if (bytes.isEmpty() || bytes.size > MAX_INLINE_THUMB_BYTES) null
+                else Base64.getEncoder().encodeToString(bytes)
+            }.getOrNull()
+        }
     }
 
     /**
@@ -150,4 +172,8 @@ class MessageWriter internal constructor(
     /** [encode] then [write], for a send with no row to keep the ciphertext on. */
     suspend fun send(message: Message, target: SendTarget): String =
         write(message, encode(message, target))
+
+    companion object {
+        private const val MAX_INLINE_THUMB_BYTES = 3 * 1024
+    }
 }

@@ -3,12 +3,15 @@ package com.firestream.chat.data.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -30,6 +33,65 @@ class ImageCompressor @Inject constructor(
          * can quote the same number in the HD sheet's estimate instead of restating it. */
         internal const val MAX_DIMENSION = 1600
         private const val JPEG_QUALITY = 80
+        internal const val INLINE_PREVIEW_MAX_DIMENSION = 64
+        internal const val INLINE_PREVIEW_MAX_BYTES = 3 * 1024
+        private const val INLINE_PREVIEW_QUALITY = 40
+        private const val INLINE_PREVIEW_FALLBACK_QUALITY = 20
+    }
+
+    /**
+     * Generates a tiny (<= 64 px, <= 3 KiB) EXIF-oriented lossy WebP preview
+     * suitable for embedding inline inside a 1:1 E2EE `MessageEnvelope`.
+     * Returns `null` if decoding fails or even reduced-quality output exceeds 3 KiB.
+     */
+    suspend fun generateInlinePreview(uri: Uri): ByteArray? =
+        processingLimiter.withPermit {
+            withContext(Dispatchers.IO) {
+                try {
+                    val source = if (uri.scheme == "file" && uri.path != null) {
+                        ImageDecoder.createSource(File(uri.path!!))
+                    } else {
+                        ImageDecoder.createSource(context.contentResolver, uri)
+                    }
+                    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = false
+                        val srcW = info.size.width
+                        val srcH = info.size.height
+                        if (srcW > 0 && srcH > 0) {
+                            val longest = maxOf(srcW, srcH)
+                            if (longest > INLINE_PREVIEW_MAX_DIMENSION) {
+                                val scale = INLINE_PREVIEW_MAX_DIMENSION.toFloat() / longest
+                                decoder.setTargetSize(
+                                    (srcW * scale).toInt().coerceAtLeast(1),
+                                    (srcH * scale).toInt().coerceAtLeast(1),
+                                )
+                            }
+                        }
+                    }
+                    try {
+                        encodeInlinePreviewWithinCap(bitmap)
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+
+    private fun encodeInlinePreviewWithinCap(bitmap: Bitmap): ByteArray? {
+        for (quality in listOf(INLINE_PREVIEW_QUALITY, INLINE_PREVIEW_FALLBACK_QUALITY)) {
+            val out = ByteArrayOutputStream()
+            val ok = bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, out)
+            if (ok) {
+                val bytes = out.toByteArray()
+                if (bytes.isNotEmpty() && bytes.size <= INLINE_PREVIEW_MAX_BYTES) return bytes
+            }
+        }
+        return null
     }
 
     /**

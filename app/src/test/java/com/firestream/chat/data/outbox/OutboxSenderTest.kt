@@ -56,6 +56,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -213,6 +214,7 @@ class OutboxSenderTest {
         coEvery { mediaFileManager.saveLocalThumbnail(any(), any()) } answers {
             File("/files/thumbs/${firstArg<String>()}.jpg")
         }
+        coEvery { imageCompressor.generateInlinePreview(any()) } returns null
         recordPlainWrites()
         recordEncryptedWrites()
         every { messageSource.lastContentFor(any(), any()) } returns "preview"
@@ -1434,6 +1436,52 @@ class OutboxSenderTest {
         assertEquals(1, writes.size)
         coVerify(exactly = 1) { outboxFiles.delete("imgKoCopyFail") }
         coVerify(exactly = 1) { chatDao.updateLastMessage("chat1", "imgKoCopyFail", "preview", 1_000L) }
+    }
+
+    @Test
+    fun `E2EE IMAGE send generates inline preview, saves localThumbUri, and embeds inlineB64 in envelope`() = runTest {
+        val compressed = File.createTempFile("img_inline_", ".jpg").apply {
+            writeBytes(ByteArray(2_000) { 0x1A })
+        }
+        val thumbBytes = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x22, 0x33)
+        val thumbFile = File.createTempFile("inline_thumb_", ".jpg").apply {
+            writeBytes(thumbBytes)
+            deleteOnExit()
+        }
+        val capturedEnvelope = slot<String>()
+        coEvery { signalManager.encrypt("peer1", capture(capturedEnvelope)) } returns
+            EncryptedMessage("cipher-img-inline", signalType = 3, peerIdentity = "id-1")
+        coEvery { imageCompressor.processImage(any(), any()) } returns
+            ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgInline", any(), "jpg") } returns File("/media/imgInline.jpg")
+        coEvery { imageCompressor.generateInlinePreview(any()) } returns thumbBytes
+        coEvery { mediaFileManager.saveLocalThumbnailBytes("imgInline", thumbBytes) } returns thumbFile
+
+        store(sending("imgInline", MessageType.IMAGE, localUri = "content://picker/inline"), target = SendTarget.Peer("peer1"))
+
+        val sent = newSender(buildEncrypts = true).send("imgInline")
+
+        assertEquals(MessageStatus.SENT, sent.status)
+        assertEquals(thumbFile.absolutePath, stored("imgInline").localThumbUri)
+        val env = MessageEnvelope.decode(capturedEnvelope.captured)
+        assertEquals(Base64.getEncoder().encodeToString(thumbBytes), env.thumb?.inlineB64)
+    }
+
+    @Test
+    fun `plaintext IMAGE send does not generate inline preview`() = runTest {
+        val compressed = File.createTempFile("img_plain_", ".jpg").apply {
+            writeBytes(ByteArray(1_000) { 0x05 })
+        }
+        coEvery { imageCompressor.processImage(any(), any()) } returns
+            ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgPlain", any(), "jpg") } returns File("/media/imgPlain.jpg")
+
+        store(sending("imgPlain", MessageType.IMAGE, localUri = "content://picker/plain"))
+
+        sender.send("imgPlain")
+
+        coVerify(exactly = 0) { imageCompressor.generateInlinePreview(any()) }
+        coVerify(exactly = 0) { mediaFileManager.saveLocalThumbnailBytes(any(), any()) }
     }
 }
 

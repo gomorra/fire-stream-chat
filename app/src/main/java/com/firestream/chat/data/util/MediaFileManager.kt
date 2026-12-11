@@ -25,6 +25,7 @@ import com.firestream.chat.data.crypto.MediaCrypto
 import com.firestream.chat.data.crypto.MediaEncryptionParams
 import com.firestream.chat.data.sticker.StickerDownloads
 import com.firestream.chat.di.MediaDownloadClient
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageType
 import com.firestream.chat.domain.util.KlipyUrls
@@ -37,6 +38,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -92,10 +97,14 @@ class MediaFileManager internal constructor(
         val deferred: CompletableDeferred<File>,
         val job: Job,
         private val clock: () -> Long,
+        private val onProgress: ((Float) -> Unit)? = null,
     ) {
         @Volatile
         var lastProgressAtMs: Long = clock()
             private set
+
+        private var lastEmittedProgress: Float = -1f
+        private var lastEmittedAtMs: Long = 0L
 
         @Volatile
         private var activeCall: Call? = null
@@ -114,6 +123,22 @@ class MediaFileManager internal constructor(
 
         fun markProgress() {
             lastProgressAtMs = clock()
+        }
+
+        fun markByteProgress(transferredBytes: Long, totalBytes: Long?) {
+            val now = clock()
+            lastProgressAtMs = now
+            if (totalBytes == null || totalBytes <= 0L) return
+            val progress = (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            if (lastEmittedProgress < 0f ||
+                progress - lastEmittedProgress >= PROGRESS_MIN_DELTA ||
+                now - lastEmittedAtMs >= PROGRESS_MIN_INTERVAL_MS ||
+                progress >= 1f
+            ) {
+                lastEmittedProgress = progress
+                lastEmittedAtMs = now
+                onProgress?.invoke(progress)
+            }
         }
 
         fun isStale(thresholdMs: Long): Boolean = clock() - lastProgressAtMs >= thresholdMs
@@ -138,6 +163,18 @@ class MediaFileManager internal constructor(
 
     private val inFlightDownloads = ConcurrentHashMap<String, InFlightDownload>()
     private val encPartLocks = HashMap<String, EncPartLock>()
+    private val downloadStateLock = Any()
+    private val activeStateOwners = HashMap<String, InFlightDownload>()
+    private val _downloadStates = MutableStateFlow<Map<String, MediaDownloadState>>(emptyMap())
+    val downloadStates: StateFlow<Map<String, MediaDownloadState>> = _downloadStates.asStateFlow()
+
+    internal fun clearDownloadState(messageId: String) {
+        synchronized(downloadStateLock) {
+            if (activeStateOwners[messageId] == null && _downloadStates.value.containsKey(messageId)) {
+                _downloadStates.update { it - messageId }
+            }
+        }
+    }
 
     @Suppress("DEPRECATION")
     private val mediaRoot: File by lazy {
@@ -185,13 +222,16 @@ class MediaFileManager internal constructor(
             check(!KlipyUrls.isMedia(mediaUrl)) { "This picture is shown from KLIPY and can't be saved" }
             val extension = extractExtension(mediaUrl)
             val localFile = getLocalFile(chatId, messageId, extension)
-            if (isReadableFile(localFile)) return@withContext localFile
+            if (isReadableFile(localFile)) {
+                clearDownloadState(messageId)
+                return@withContext localFile
+            }
             deduplicated(messageId, forceRestart = forceRestart) { flight ->
                 if (isReadableFile(localFile)) return@deduplicated localFile
                 try {
-                    fetch(mediaUrl, flight) { input ->
+                    fetch(mediaUrl, flight) { input, totalBytes ->
                         writeViaMediaStore(localFile.name, mimeFromExtension(extension)) { output ->
-                            copyWithProgress(input, output, flight)
+                            copyWithProgress(input, output, flight, initialBytes = 0L, totalBytes = totalBytes)
                         }
                     }
                 } catch (e: Exception) {
@@ -241,6 +281,20 @@ class MediaFileManager internal constructor(
             target
         }
 
+    /** Writes raw thumbnail bytes atomically (`.part` -> rename) to `filesDir/thumbs/{messageId}.jpg`. */
+    suspend fun saveLocalThumbnailBytes(messageId: String, bytes: ByteArray): File =
+        withContext(Dispatchers.IO) {
+            val target = getLocalThumbFile(messageId)
+            val partial = File.createTempFile("${target.name}.", ".part", target.parentFile)
+            try {
+                partial.writeBytes(bytes)
+                if (!partial.renameTo(target)) throw IOException("Cannot save thumbnail for $messageId")
+            } finally {
+                partial.delete()
+            }
+            target
+        }
+
     /**
      * Downloads an AES-256-GCM encrypted video thumbnail `.enc` blob, verifies
      * its SHA-256 digest and GCM tags, and writes the decrypted JPEG to
@@ -254,7 +308,7 @@ class MediaFileManager internal constructor(
     ): File = withContext(Dispatchers.IO) {
         val target = getLocalThumbFile(messageId)
         if (target.exists()) return@withContext target
-        deduplicated("thumb:$messageId", forceRestart = forceRestart) { flight ->
+        deduplicated("thumb:$messageId", forceRestart = forceRestart, trackState = false) { flight ->
             if (target.exists()) return@deduplicated target
             withEncPartFile("thumb_$messageId", flight) { encPart, isShared ->
                 fetchToResumableFile(thumbnailUrl, encPart, flight)
@@ -420,7 +474,10 @@ class MediaFileManager internal constructor(
         encryption: MediaEncryptionParams,
         forceRestart: Boolean = false,
     ): File = withContext(Dispatchers.IO) {
-        if (target.exists()) return@withContext target
+        if (target.exists()) {
+            clearDownloadState(messageId)
+            return@withContext target
+        }
         deduplicated(messageId, forceRestart = forceRestart) { flight ->
             if (target.exists()) return@deduplicated target
             withEncPartFile(messageId, flight) { encPart, isShared ->
@@ -450,7 +507,10 @@ class MediaFileManager internal constructor(
         forceRestart: Boolean = false,
     ): File = withContext(Dispatchers.IO) {
         val localFile = getLocalFile(chatId, messageId, extension)
-        if (isReadableFile(localFile)) return@withContext localFile
+        if (isReadableFile(localFile)) {
+            clearDownloadState(messageId)
+            return@withContext localFile
+        }
         deduplicated(messageId, forceRestart = forceRestart) { flight ->
             if (isReadableFile(localFile)) return@deduplicated localFile
             withEncPartFile(messageId, flight) { encPart, isShared ->
@@ -477,7 +537,10 @@ class MediaFileManager internal constructor(
     ): File =
         withContext(Dispatchers.IO) {
             check(!KlipyUrls.isMedia(mediaUrl)) { "This picture is shown from KLIPY and can't be saved" }
-            if (isReadableFile(target)) return@withContext target
+            if (isReadableFile(target)) {
+                clearDownloadState(messageId)
+                return@withContext target
+            }
             deduplicated(messageId, forceRestart = forceRestart) { flight ->
                 if (isReadableFile(target)) return@deduplicated target
                 target.parentFile?.mkdirs()
@@ -485,8 +548,10 @@ class MediaFileManager internal constructor(
                 val partial = File.createTempFile(partialPrefix, ".part", target.parentFile)
                 try {
                     try {
-                        fetch(mediaUrl, flight) { input ->
-                            partial.outputStream().use { output -> copyWithProgress(input, output, flight) }
+                        fetch(mediaUrl, flight) { input, totalBytes ->
+                            partial.outputStream().use { output ->
+                                copyWithProgress(input, output, flight, initialBytes = 0L, totalBytes = totalBytes)
+                            }
                         }
                     } catch (e: Exception) {
                         e.rethrowIfCancellation()
@@ -522,6 +587,7 @@ class MediaFileManager internal constructor(
     private suspend fun deduplicated(
         key: String,
         forceRestart: Boolean = false,
+        trackState: Boolean = true,
         download: suspend (InFlightDownload) -> File,
     ): File {
         while (true) {
@@ -545,10 +611,28 @@ class MediaFileManager internal constructor(
 
             val deferred = CompletableDeferred<File>()
             val flightJob = Job(currentCoroutineContext()[Job])
-            val flight = InFlightDownload(deferred, flightJob, clock)
+            lateinit var flight: InFlightDownload
+            flight = InFlightDownload(
+                deferred = deferred,
+                job = flightJob,
+                clock = clock,
+                onProgress = if (trackState) { progress ->
+                    synchronized(downloadStateLock) {
+                        if (activeStateOwners[key] === flight) {
+                            _downloadStates.update { it + (key to MediaDownloadState.Downloading(progress)) }
+                        }
+                    }
+                } else null,
+            )
             if (inFlightDownloads.putIfAbsent(key, flight) != null) {
                 flightJob.complete()
                 continue
+            }
+            if (trackState) {
+                synchronized(downloadStateLock) {
+                    activeStateOwners[key] = flight
+                    _downloadStates.update { it + (key to MediaDownloadState.Downloading(null)) }
+                }
             }
 
             try {
@@ -571,6 +655,13 @@ class MediaFileManager internal constructor(
                         }
                     }
                 }
+                if (trackState) {
+                    synchronized(downloadStateLock) {
+                        if (activeStateOwners.remove(key, flight)) {
+                            _downloadStates.update { it - key }
+                        }
+                    }
+                }
                 inFlightDownloads.remove(key, flight)
                 deferred.complete(result)
                 return result
@@ -582,20 +673,46 @@ class MediaFileManager internal constructor(
                 // CancellationException so active waiters never inherit a spurious IO failure and
                 // instead loop to start/join a fresh download.
                 if (flight.wasReplaced) {
+                    if (trackState) {
+                        synchronized(downloadStateLock) {
+                            if (activeStateOwners.remove(key, flight)) {
+                                _downloadStates.update { it - key }
+                            }
+                        }
+                    }
                     deferred.completeExceptionally(CancellationException("Stalled download replaced"))
                     if (!currentCoroutineContext().isActive) {
                         throw CancellationException("Download cancelled", t)
                     }
-                } else if (flightJob.isCancelled) {
+                } else if (flightJob.isCancelled || t is CancellationException) {
+                    if (trackState) {
+                        synchronized(downloadStateLock) {
+                            if (activeStateOwners.remove(key, flight)) {
+                                _downloadStates.update { it - key }
+                            }
+                        }
+                    }
                     val cancelEx = (t as? CancellationException)
                         ?: CancellationException("Download caller cancelled", t)
                     deferred.completeExceptionally(cancelEx)
                     throw cancelEx
                 } else {
+                    if (trackState) {
+                        synchronized(downloadStateLock) {
+                            if (activeStateOwners.remove(key, flight)) {
+                                _downloadStates.update { it + (key to MediaDownloadState.Failed(t.message)) }
+                            }
+                        }
+                    }
                     deferred.completeExceptionally(t)
                     throw t
                 }
             } finally {
+                if (trackState) {
+                    synchronized(downloadStateLock) {
+                        activeStateOwners.remove(key, flight)
+                    }
+                }
                 inFlightDownloads.remove(key, flight)
                 flightJob.complete()
             }
@@ -705,9 +822,19 @@ class MediaFileManager internal constructor(
                     false
                 }
                 val body = response.body ?: throw IOException("Empty response body")
+                val initialBytes = if (append) existingBytes else 0L
+                val totalBytes = if (append) {
+                    parseContentRangeTotal(response.header("Content-Range"))
+                        ?: body.contentLength().takeIf { it > 0L }?.let { existingBytes + it }
+                } else {
+                    body.contentLength().takeIf { it > 0L }
+                }
+                if (initialBytes > 0L && totalBytes != null) {
+                    flight?.markByteProgress(initialBytes, totalBytes)
+                }
                 body.byteStream().use { input ->
                     FileOutputStream(partFile, append).use { output ->
-                        copyWithProgress(input, output, flight)
+                        copyWithProgress(input, output, flight, initialBytes = initialBytes, totalBytes = totalBytes)
                     }
                 }
                 return
@@ -721,7 +848,7 @@ class MediaFileManager internal constructor(
      * So does a url on Klipy's media hosts: every download here ends in a file,
      * and [downloadAndSave] is also called with a url straight from a screen.
      */
-    private fun fetch(mediaUrl: String, flight: InFlightDownload?, write: (InputStream) -> Unit) {
+    private fun fetch(mediaUrl: String, flight: InFlightDownload?, write: (InputStream, Long?) -> Unit) {
         check(!KlipyUrls.isMedia(mediaUrl)) { "This picture is shown from KLIPY and can't be saved" }
         val request = Request.Builder().url(mediaUrl).build()
         val call = httpClient.newCall(request)
@@ -731,7 +858,8 @@ class MediaFileManager internal constructor(
                 throw HttpStatusException(response.code, "Download failed: ${response.code}")
             }
             val body = response.body ?: throw IOException("Empty response body")
-            body.byteStream().use(write)
+            val totalBytes = body.contentLength().takeIf { it > 0L }
+            body.byteStream().use { input -> write(input, totalBytes) }
         }
     }
 
@@ -739,14 +867,18 @@ class MediaFileManager internal constructor(
         input: InputStream,
         output: OutputStream,
         flight: InFlightDownload?,
+        initialBytes: Long = 0L,
+        totalBytes: Long? = null,
     ) {
         val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        var transferred = initialBytes
         while (true) {
             val n = input.read(buffer)
             if (n == -1) break
             if (n > 0) {
                 output.write(buffer, 0, n)
-                flight?.markProgress()
+                transferred += n
+                flight?.markByteProgress(transferred, totalBytes)
             }
         }
         output.flush()
@@ -756,6 +888,12 @@ class MediaFileManager internal constructor(
         if (header == null || !header.startsWith("bytes ", ignoreCase = true)) return null
         val rangePart = header.substring(6).trim().substringBefore('/')
         return rangePart.substringBefore('-').toLongOrNull()
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        if (header == null || !header.startsWith("bytes ", ignoreCase = true)) return null
+        val totalPart = header.substringAfter('/', "").trim()
+        return totalPart.toLongOrNull()?.takeIf { it > 0L }
     }
 
     private fun sanitizeId(id: String): String =
@@ -952,6 +1090,8 @@ class MediaFileManager internal constructor(
         const val STALE_DOWNLOAD_THRESHOLD_MS = 10_000L
         private const val STALE_CANCEL_WAIT_MS = 500L
         private val STALE_PART_MAX_AGE_MS = TimeUnit.HOURS.toMillis(24)
+        private const val PROGRESS_MIN_DELTA = 0.02f
+        private const val PROGRESS_MIN_INTERVAL_MS = 100L
 
         /** Sweeps abandoned partial download files older than [maxAgeMs] from `cacheDir/downloads/`. */
         fun cleanStaleDownloads(

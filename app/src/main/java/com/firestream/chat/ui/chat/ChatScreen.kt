@@ -253,6 +253,7 @@ fun ChatScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val uploadProgressMap by viewModel.uploadProgress.collectAsState()
+    val downloadStatesMap by viewModel.downloadStates.collectAsState()
     val preparingFiles by viewModel.preparingFiles.collectAsState()
     // Global "send images in HD"; the send preview's per-image pill falls back to it.
     val sendImagesFullQuality by viewModel.sendImagesFullQuality.collectAsState()
@@ -1588,6 +1589,7 @@ fun ChatScreen(
                                                 isHighlighted = highlightedMessageId == message.id,
                                                 hasReminder = message.id in uiState.messages.pendingReminderIds,
                                                 isPreparingFile = message.id in preparingFiles,
+                                                downloadState = downloadStatesMap[message.id],
                                             ),
                                         )
 

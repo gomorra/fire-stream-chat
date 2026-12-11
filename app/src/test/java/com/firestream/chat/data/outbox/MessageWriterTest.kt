@@ -19,6 +19,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.util.Base64
 
 /**
  * The encrypt-or-plaintext policy. Unit tests only ever run a debug build, so
@@ -192,6 +194,39 @@ class MessageWriterTest {
         assertTrue(writer.isReusable("peer1", EncryptedMessage("c", 3, peerIdentity = "id-1")))
         assertFalse(writer.isReusable("peer1", EncryptedMessage("c", 3, peerIdentity = "id-0")))
         assertFalse("no recorded identity: nothing to compare", writer.isReusable("peer1", EncryptedMessage("c", 3)))
+    }
+
+    @Test
+    fun `encode attaches base64 inline preview for IMAGE with localThumbUri within 3 KiB cap`() = runTest {
+        val capturedPayload = slot<String>()
+        coEvery { signalManager.encrypt("peer1", capture(capturedPayload)) } returns EncryptedMessage("cipher-img", 3)
+
+        val thumbBytes = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x10, 0x20, 0x30)
+        val smallThumb = File.createTempFile("thumb-ok", ".jpg").apply {
+            writeBytes(thumbBytes)
+            deleteOnExit()
+        }
+        val imageMsg = text.copy(
+            type = MessageType.IMAGE,
+            mediaUrl = "https://storage.example/img.enc",
+            mediaKey = "k",
+            mediaIv = "iv",
+            mediaSha256 = "sha",
+            localThumbUri = smallThumb.absolutePath,
+        )
+
+        writer().encode(imageMsg, SendTarget.Peer("peer1"))
+        val envelope = MessageEnvelope.decode(capturedPayload.captured)
+        assertEquals(Base64.getEncoder().encodeToString(thumbBytes), envelope.thumb?.inlineB64)
+
+        // Oversized (> 3 KiB) localThumbUri must be skipped rather than bloating the Signal envelope.
+        val oversizedThumb = File.createTempFile("thumb-big", ".jpg").apply {
+            writeBytes(ByteArray(4096) { 0x11 })
+            deleteOnExit()
+        }
+        writer().encode(imageMsg.copy(localThumbUri = oversizedThumb.absolutePath), SendTarget.Peer("peer1"))
+        val oversizedEnvelope = MessageEnvelope.decode(capturedPayload.captured)
+        assertNull(oversizedEnvelope.thumb?.inlineB64)
     }
 
     private fun assertPlain(encrypted: EncryptedMessage?) {

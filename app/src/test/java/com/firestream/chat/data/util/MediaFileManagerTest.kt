@@ -25,6 +25,7 @@ import com.firestream.chat.data.backup.LegacyMediaBackupFetcher
 import com.firestream.chat.data.crypto.MediaCrypto
 import com.firestream.chat.data.crypto.MediaEncryptionParams
 import com.firestream.chat.data.sticker.StickerDownloads
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -1096,5 +1097,177 @@ class MediaFileManagerTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    // ── Phase 2: downloadStates progress/failure/cleanup & saveLocalThumbnailBytes ──
+
+    @Test
+    fun `downloadStates emits Downloading progress across Range resume and clears on completion`() = runTest {
+        val plain = ByteArray(120_000) { (it % 251).toByte() }
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+        val splitAt = cipherBytes.size / 2
+
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } answers { ByteArrayOutputStream() }
+        every { resolver.update(rowUri, any(), null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val clockMs = AtomicLong(1_000L)
+            val realManager = MediaFileManager(
+                context = context,
+                httpClient = OkHttpClient(),
+                documentFiles = DocumentFiles(context),
+                stickerDownloads = stickerDownloads,
+                legacyMediaBackupFetcher = legacyMediaBackupFetcher,
+                clock = { clockMs.addAndGet(150L) },
+                staleDownloadThresholdMs = 10_000L,
+            )
+            val encPart = realManager.encPartFile("progResume")
+            encPart.parentFile!!.mkdirs()
+            encPart.writeBytes(cipherBytes.copyOfRange(0, splitAt))
+
+            val remaining = cipherBytes.copyOfRange(splitAt, cipherBytes.size)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $splitAt-${cipherBytes.size - 1}/${cipherBytes.size}")
+                    .setBody(Buffer().write(remaining))
+            )
+
+            val observed = mutableListOf<MediaDownloadState?>()
+            val collector = launch(Dispatchers.Unconfined) {
+                realManager.downloadStates.collect { map ->
+                    observed += map["progResume"]
+                }
+            }
+
+            realManager.downloadFor(
+                chatId = "c1",
+                messageId = "progResume",
+                type = MessageType.IMAGE,
+                mediaUrl = server.url("/media/c1/progResume.enc").toString(),
+                fileName = null,
+                mimeType = "image/jpeg",
+                stickerId = null,
+                encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+            )
+            collector.cancel()
+
+            val downloadingStates = observed.filterIsInstance<MediaDownloadState.Downloading>()
+            assertTrue("Expected Downloading(null) initial state", downloadingStates.any { it.progress == null })
+            val numericProgress = downloadingStates.mapNotNull { it.progress }
+            assertTrue("Expected numeric progress states", numericProgress.isNotEmpty())
+            assertTrue(
+                "Resumed progress must start near existingBytes/total (~0.5), got ${numericProgress.first()}",
+                numericProgress.first() >= 0.45f,
+            )
+            assertNull("Completed download must clear downloadStates entry", realManager.downloadStates.value["progResume"])
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `downloadStates emits Failed on error and clears stale Failed when retry starts and succeeds`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val url = server.url("/media/c1/retryState.txt").toString()
+
+            server.enqueue(MockResponse().setResponseCode(503))
+            val failure = runCatching {
+                realManager.downloadFor("c1", "retryState", MessageType.DOCUMENT, url, "r.txt", "text/plain", null)
+            }
+            assertTrue(failure.isFailure)
+            assertTrue(realManager.downloadStates.value["retryState"] is MediaDownloadState.Failed)
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("recovered"))
+            val observedDuringRetry = mutableListOf<MediaDownloadState?>()
+            val collector = launch(Dispatchers.Unconfined) {
+                realManager.downloadStates.collect { observedDuringRetry += it["retryState"] }
+            }
+            val file = realManager.downloadFor("c1", "retryState", MessageType.DOCUMENT, url, "r.txt", "text/plain", null)!!
+            collector.cancel()
+
+            assertTrue(
+                "Retry should transition to Downloading before clearing",
+                observedDuringRetry.any { it is MediaDownloadState.Downloading },
+            )
+            assertNull(realManager.downloadStates.value["retryState"])
+            file.delete()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `cancelled download and thumbnail download do not emit Failed or pollute downloadStates`() = runTest {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path?.contains("thumb") == true) {
+                    return MockResponse().setResponseCode(500)
+                }
+                started.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(200).setBody("cancelled")
+            }
+        }
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val job = launch(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "cancelNoFail", MessageType.DOCUMENT,
+                    server.url("/media/c1/cancelNoFail.txt").toString(), "c.txt", "text/plain", null,
+                )
+            }
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+            assertNull("Cancelled download must not emit Failed", realManager.downloadStates.value["cancelNoFail"])
+
+            // Thumbnail failure must not pollute downloadStates[messageId] or downloadStates["thumb:$messageId"].
+            val thumbResult = runCatching {
+                realManager.downloadEncryptedThumbnail(
+                    messageId = "vidThumbOnly",
+                    thumbnailUrl = server.url("/media/c1/thumb.enc").toString(),
+                    encryption = MediaEncryptionParams("k", "iv", "sha"),
+                )
+            }
+            assertTrue(thumbResult.isFailure)
+            assertTrue(realManager.downloadStates.value.isEmpty())
+        } finally {
+            release.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `saveLocalThumbnailBytes writes atomically to thumbs dir without leftover part files`() = runTest {
+        val bytes1 = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x01, 0x02)
+        val bytes2 = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x03, 0x04, 0x05)
+
+        val file1 = manager.saveLocalThumbnailBytes("inline1", bytes1)
+        assertEquals(File(realContext.filesDir, "thumbs/inline1.jpg"), file1)
+        assertArrayEquals(bytes1, file1.readBytes())
+
+        val file2 = manager.saveLocalThumbnailBytes("inline1", bytes2)
+        assertEquals(file1, file2)
+        assertArrayEquals(bytes2, file2.readBytes())
+
+        val leftoverParts = file1.parentFile?.listFiles { f -> f.name.endsWith(".part") }
+        assertTrue("No .part files should remain after atomic save", leftoverParts.isNullOrEmpty())
+        file2.delete()
     }
 }

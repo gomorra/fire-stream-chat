@@ -1,6 +1,7 @@
 package com.firestream.chat.data.repository
 
 import android.net.ConnectivityManager
+import com.firestream.chat.data.crypto.MessageEnvelope
 import com.firestream.chat.data.crypto.SignalManager
 import com.firestream.chat.data.local.AutoDownloadOption
 import com.firestream.chat.data.local.PreferencesDataStore
@@ -40,6 +41,7 @@ import org.junit.Test
 import org.signal.libsignal.protocol.message.CiphertextMessage
 import java.io.File
 import java.io.IOException
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -475,6 +477,44 @@ class MessageRepositoryPushReconcileTest {
         repository.ensureLocalCopiesForChat(CHAT)
 
         coVerify(exactly = 1) { mediaBackfillScheduler.retryDownloads() }
+    }
+
+    @Test
+    fun `a pushed encrypted image persists inline preview bytes to localThumbUri`() = runTest {
+        val previewBytes = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x0A, 0x0B)
+        val envelopeJson = MessageEnvelope.fromMessage(
+            Message(
+                id = "mInline",
+                chatId = CHAT,
+                senderId = PEER,
+                type = MessageType.IMAGE,
+                mediaUrl = "https://storage.example/mInline.enc",
+                mediaKey = "k",
+                mediaIv = "iv",
+                mediaSha256 = "sha",
+            ),
+            inlineThumbB64 = Base64.getEncoder().encodeToString(previewBytes),
+        ).encode()
+
+        coEvery {
+            messageSource.fetchMessage(CHAT, "mInline")
+        } returns photo("mInline").copy(
+            content = null,
+            ciphertext = "cipher-inline",
+            signalType = CiphertextMessage.WHISPER_TYPE,
+            mediaUrl = null,
+        )
+        coEvery { signalManager.decrypt(PEER, any()) } returns envelopeJson
+        val thumbFile = File("/files/thumbs/mInline.jpg")
+        coEvery { mediaFileManager.saveLocalThumbnailBytes("mInline", any()) } returns thumbFile
+
+        val result = repository.reconcileFromPush(CHAT, "mInline")
+
+        assertTrue(result is PushReconcileResult.Reconciled)
+        assertEquals(thumbFile.absolutePath, (result as PushReconcileResult.Reconciled).message.localThumbUri)
+        coVerify(exactly = 1) { mediaFileManager.saveLocalThumbnailBytes("mInline", match { it.contentEquals(previewBytes) }) }
+        coVerify(exactly = 1) { messageDao.updateLocalThumbUri("mInline", thumbFile.absolutePath) }
+        coVerify(exactly = 1) { mediaBackfillScheduler.enqueuePushDownload() }
     }
 
     private fun pendingRow(id: String) = MessageEntity(

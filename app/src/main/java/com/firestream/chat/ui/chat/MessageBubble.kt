@@ -94,12 +94,15 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import com.firestream.chat.domain.util.MapUrls
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -120,11 +123,13 @@ import coil.request.ImageRequest
 import com.firestream.chat.R
 import com.firestream.chat.data.remote.LinkPreview
 import com.firestream.chat.domain.model.CallLogType
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
 import com.firestream.chat.domain.model.StickerFormat
 import com.firestream.chat.domain.util.FilePreviewSource
+import com.firestream.chat.domain.util.formatFileSize
 import com.firestream.chat.ui.components.StickerImage
 import com.firestream.chat.ui.components.placeholderLabel
 import com.firestream.chat.ui.components.rememberAnimatedImageRequest
@@ -170,6 +175,8 @@ internal data class MessageBubbleState(
     // True while a DOCUMENT's file is being fetched for Open / Share / Save —
     // the file card's badge shows a spinner (ChatViewModel.preparingFiles).
     val isPreparingFile: Boolean = false,
+    // Live download progress or failure for encrypted media missing a local copy.
+    val downloadState: MediaDownloadState? = null,
 )
 
 @Immutable
@@ -971,352 +978,20 @@ private fun MessageBubbleBody(
                 onLongPress = onLongPress,
             )
             // A GIF is the photo layout with an animated request and a badge.
-            MessageType.IMAGE, MessageType.GIF -> {
-                val isGif = message.type == MessageType.GIF
-                val aspectRatio = if (message.mediaWidth != null && message.mediaHeight != null && message.mediaHeight > 0) {
-                    message.mediaWidth.toFloat() / message.mediaHeight.toFloat()
-                } else {
-                    // Old messages without dimensions, and a GIF whose header could not be read at send.
-                    4f / 3f
-                }
-
-                val stillModel = rememberMessageImageModel(message)
-                val imageModel = if (isGif && stillModel != null) rememberAnimatedImageRequest(stillModel) else stillModel
-
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 280.dp)
-                        .then(
-                            if (aspectRatio > 0) Modifier.aspectRatio(aspectRatio, matchHeightConstraintsFirst = aspectRatio < 0.5f)
-                            else Modifier
-                        )
-                        .heightIn(min = 100.dp, max = 400.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .combinedClickable(
-                            onClick = {
-                                if (imageModel == null) {
-                                    if (message.isEncryptedMedia && message.mediaUrl != null) {
-                                        callbacks.onDownloadMedia?.invoke()
-                                    }
-                                    return@combinedClickable
-                                }
-                                // A GIF already plays in place, and the fullscreen
-                                // viewer would show it as a still.
-                                val clickUrl = message.displayMediaSource.takeUnless { isGif }
-                                clickUrl?.let { callbacks.onImageClick(it) }
-                            },
-                            onLongClick = { onLongPress() }
-                        )
-                ) {
-                    if (imageModel != null) {
-                        AsyncImage(
-                            model = imageModel,
-                            contentDescription = if (isGif) "GIF" else "Image",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                            error = rememberVectorPainter(Icons.Default.BrokenImage)
-                        )
-                        if (isGif) {
-                            GifBadge(modifier = Modifier.align(Alignment.TopStart).padding(6.dp))
-                        }
-
-                        // Upload progress overlay
-                        val progress = state.uploadProgress
-                        if (progress != null && progress < 1f) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(8.dp)
-                                    .size(28.dp)
-                                    .background(
-                                        color = Color.Black.copy(alpha = 0.5f),
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.size(20.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp
-                                )
-                            }
-                        }
-
-                        // Failed-send retry overlay. Suppressed while a retry is in
-                        // flight (uploadProgress != null) so it doesn't fight the
-                        // progress spinner.
-                        val onRetry = callbacks.onRetrySend
-                        if (message.status == MessageStatus.FAILED && progress == null && onRetry != null) {
-                            Box(
-                                modifier = Modifier
-                                    .matchParentSize()
-                                    .background(Color.Black.copy(alpha = 0.35f))
-                                    .clickable { onRetry() },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .background(
-                                                color = Color.Black.copy(alpha = 0.6f),
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Retry sending",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(28.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = "Failed to send",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
-                            }
-                        }
-                    } else if (message.isEncryptedMedia && message.mediaUrl != null) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(28.dp),
-                                strokeWidth = 2.5.dp,
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BrokenImage,
-                                contentDescription = "Image unavailable",
-                                modifier = Modifier.size(40.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                if (message.content.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            lineHeightStyle = CenteredLineHeight
-                        ),
-                        color = textColor
-                    )
-                }
-            }
-            MessageType.VIDEO -> {
-                val aspectRatio = if (message.mediaWidth != null && message.mediaHeight != null && message.mediaHeight > 0) {
-                    message.mediaWidth.toFloat() / message.mediaHeight.toFloat()
-                } else {
-                    4f / 3f // fallback for old messages without dimensions
-                }
-
-                val videoThumbModel = rememberMessageVideoThumbModel(message)
-                val readableLocalVideo = remember(message.localUri) {
-                    message.localUri?.let { File(it) }?.takeIf { it.exists() && it.isFile && it.canRead() }
-                }
-                val needsEncryptedVideoDownload = message.isEncryptedMedia && message.mediaUrl != null && readableLocalVideo == null
-                val progress = state.uploadProgress
-                // Hide the play affordance while an upload is in flight — the
-                // progress ring is the only interactive overlay in that state.
-                val showPlayButton = (progress == null || progress >= 1f) && !needsEncryptedVideoDownload
-
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 280.dp)
-                        .then(
-                            if (aspectRatio > 0) Modifier.aspectRatio(aspectRatio, matchHeightConstraintsFirst = aspectRatio < 0.5f)
-                            else Modifier
-                        )
-                        .heightIn(min = 100.dp, max = 400.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .combinedClickable(
-                            onClick = {
-                                if (needsEncryptedVideoDownload) {
-                                    callbacks.onDownloadMedia?.invoke()
-                                    return@combinedClickable
-                                }
-                                val clickUrl = if (message.isEncryptedMedia) {
-                                    readableLocalVideo?.absolutePath
-                                } else {
-                                    message.displayMediaSource
-                                }
-                                clickUrl?.let { callbacks.onVideoClick(it) }
-                            },
-                            onLongClick = { onLongPress() }
-                        )
-                ) {
-                    if (videoThumbModel != null) {
-                        AsyncImage(
-                            model = videoThumbModel,
-                            contentDescription = "Video",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                            error = rememberVectorPainter(Icons.Default.BrokenImage)
-                        )
-
-                        if (needsEncryptedVideoDownload) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(48.dp)
-                                    .background(
-                                        color = Color.Black.copy(alpha = 0.45f),
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(24.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.5.dp,
-                                )
-                            }
-                        } else if (showPlayButton) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(48.dp)
-                                    .background(
-                                        color = Color.Black.copy(alpha = 0.45f),
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Play video",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
-
-                        val durationSeconds = message.duration
-                        if (durationSeconds != null && durationSeconds > 0) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(6.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Color.Black.copy(alpha = 0.55f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = formatDuration(durationSeconds),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-
-                        // Upload progress overlay
-                        if (progress != null && progress < 1f) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(8.dp)
-                                    .size(28.dp)
-                                    .background(
-                                        color = Color.Black.copy(alpha = 0.5f),
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.size(20.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp
-                                )
-                            }
-                        }
-
-                        // Failed-send retry overlay. Suppressed while a retry is in
-                        // flight (uploadProgress != null) so it doesn't fight the
-                        // progress spinner.
-                        val onRetry = callbacks.onRetrySend
-                        if (message.status == MessageStatus.FAILED && progress == null && onRetry != null) {
-                            Box(
-                                modifier = Modifier
-                                    .matchParentSize()
-                                    .background(Color.Black.copy(alpha = 0.35f))
-                                    .clickable { onRetry() },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .background(
-                                                color = Color.Black.copy(alpha = 0.6f),
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Retry sending",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(28.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = "Failed to send",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
-                            }
-                        }
-                    } else if (message.isEncryptedMedia && message.mediaUrl != null) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(28.dp),
-                                strokeWidth = 2.5.dp,
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BrokenImage,
-                                contentDescription = "Video unavailable",
-                                modifier = Modifier.size(40.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-                if (message.content.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = message.content,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            lineHeightStyle = CenteredLineHeight
-                        ),
-                        color = textColor
-                    )
-                }
-            }
+            MessageType.IMAGE, MessageType.GIF -> ImageBubbleContent(
+                message = message,
+                textColor = textColor,
+                callbacks = callbacks,
+                state = state,
+                onLongPress = onLongPress,
+            )
+            MessageType.VIDEO -> VideoBubbleContent(
+                message = message,
+                textColor = textColor,
+                callbacks = callbacks,
+                state = state,
+                onLongPress = onLongPress,
+            )
             MessageType.VOICE -> {
                 val voiceSource = message.displayMediaSource
                 if (message.localUri == null && message.mediaUrl != null) {
@@ -1483,6 +1158,440 @@ private fun MessageBubbleBody(
                 }
             }
         }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ImageBubbleContent(
+    message: Message,
+    textColor: Color,
+    callbacks: MessageBubbleCallbacks,
+    state: MessageBubbleState,
+    onLongPress: () -> Unit,
+) {
+    val isGif = message.type == MessageType.GIF
+    val aspectRatio = if (message.mediaWidth != null && message.mediaHeight != null && message.mediaHeight > 0) {
+        message.mediaWidth.toFloat() / message.mediaHeight.toFloat()
+    } else {
+        // Old messages without dimensions, and a GIF whose header could not be read at send.
+        4f / 3f
+    }
+
+    val stillModel = rememberMessageImageModel(message)
+    val imageModel = if (isGif && stillModel != null) rememberAnimatedImageRequest(stillModel) else stillModel
+
+    Box(
+        modifier = Modifier
+            .widthIn(max = 280.dp)
+            .then(
+                if (aspectRatio > 0) Modifier.aspectRatio(aspectRatio, matchHeightConstraintsFirst = aspectRatio < 0.5f)
+                else Modifier
+            )
+            .heightIn(min = 100.dp, max = 400.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(
+                onClick = {
+                    if (imageModel == null) {
+                        if (message.isEncryptedMedia && message.mediaUrl != null) {
+                            callbacks.onDownloadMedia?.invoke()
+                        }
+                        return@combinedClickable
+                    }
+                    // A GIF already plays in place, and the fullscreen
+                    // viewer would show it as a still.
+                    val clickUrl = message.displayMediaSource.takeUnless { isGif }
+                    clickUrl?.let { callbacks.onImageClick(it) }
+                },
+                onLongClick = { onLongPress() }
+            )
+    ) {
+        if (imageModel != null) {
+            AsyncImage(
+                model = imageModel,
+                contentDescription = if (isGif) "GIF" else "Image",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+                error = rememberVectorPainter(Icons.Default.BrokenImage)
+            )
+            if (isGif) {
+                GifBadge(modifier = Modifier.align(Alignment.TopStart).padding(6.dp))
+            }
+
+            val progress = state.uploadProgress
+            if (progress != null && progress < 1f) {
+                UploadProgressBadge(
+                    progress = progress,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
+                )
+            }
+
+            val onRetry = callbacks.onRetrySend
+            if (message.status == MessageStatus.FAILED && progress == null && onRetry != null) {
+                FailedSendOverlay(
+                    onRetry = onRetry,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        } else if (message.isEncryptedMedia && message.mediaUrl != null) {
+            val thumbSource = message.displayThumbSource
+            val localThumbFile = remember(thumbSource) {
+                thumbSource?.let(::File)?.takeIf { it.exists() && it.isFile && it.canRead() }
+            }
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (localThumbFile != null) {
+                    AsyncImage(
+                        model = localThumbFile,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .blur(12.dp),
+                    )
+                }
+                MediaDownloadOverlay(
+                    downloadState = state.downloadState,
+                    fileSize = message.fileSize,
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.BrokenImage,
+                    contentDescription = "Image unavailable",
+                    modifier = Modifier.size(40.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    if (message.content.isNotBlank()) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = message.content,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                lineHeightStyle = CenteredLineHeight,
+            ),
+            color = textColor,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun VideoBubbleContent(
+    message: Message,
+    textColor: Color,
+    callbacks: MessageBubbleCallbacks,
+    state: MessageBubbleState,
+    onLongPress: () -> Unit,
+) {
+    val aspectRatio = if (message.mediaWidth != null && message.mediaHeight != null && message.mediaHeight > 0) {
+        message.mediaWidth.toFloat() / message.mediaHeight.toFloat()
+    } else {
+        4f / 3f // fallback for old messages without dimensions
+    }
+
+    val videoThumbModel = rememberMessageVideoThumbModel(message)
+    val readableLocalVideo = remember(message.localUri) {
+        message.localUri?.let { File(it) }?.takeIf { it.exists() && it.isFile && it.canRead() }
+    }
+    val needsEncryptedVideoDownload = message.isEncryptedMedia && message.mediaUrl != null && readableLocalVideo == null
+    val progress = state.uploadProgress
+    // Hide the play affordance while an upload is in flight — the
+    // progress ring is the only interactive overlay in that state.
+    val showPlayButton = (progress == null || progress >= 1f) && !needsEncryptedVideoDownload
+
+    Box(
+        modifier = Modifier
+            .widthIn(max = 280.dp)
+            .then(
+                if (aspectRatio > 0) Modifier.aspectRatio(aspectRatio, matchHeightConstraintsFirst = aspectRatio < 0.5f)
+                else Modifier
+            )
+            .heightIn(min = 100.dp, max = 400.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(
+                onClick = {
+                    if (needsEncryptedVideoDownload) {
+                        callbacks.onDownloadMedia?.invoke()
+                        return@combinedClickable
+                    }
+                    val clickUrl = if (message.isEncryptedMedia) {
+                        readableLocalVideo?.absolutePath
+                    } else {
+                        message.displayMediaSource
+                    }
+                    clickUrl?.let { callbacks.onVideoClick(it) }
+                },
+                onLongClick = { onLongPress() }
+            )
+    ) {
+        if (videoThumbModel != null) {
+            AsyncImage(
+                model = videoThumbModel,
+                contentDescription = "Video",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+                error = rememberVectorPainter(Icons.Default.BrokenImage),
+            )
+
+            if (needsEncryptedVideoDownload) {
+                MediaDownloadOverlay(
+                    downloadState = state.downloadState,
+                    fileSize = message.fileSize,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            } else if (showPlayButton) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(48.dp)
+                        .background(
+                            color = Color.Black.copy(alpha = 0.45f),
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "Play video",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
+            }
+
+            val durationSeconds = message.duration
+            if (durationSeconds != null && durationSeconds > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = formatDuration(durationSeconds),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+
+            if (progress != null && progress < 1f) {
+                UploadProgressBadge(
+                    progress = progress,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
+                )
+            }
+
+            val onRetry = callbacks.onRetrySend
+            if (message.status == MessageStatus.FAILED && progress == null && onRetry != null) {
+                FailedSendOverlay(
+                    onRetry = onRetry,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        } else if (message.isEncryptedMedia && message.mediaUrl != null) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                MediaDownloadOverlay(
+                    downloadState = state.downloadState,
+                    fileSize = message.fileSize,
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.BrokenImage,
+                    contentDescription = "Video unavailable",
+                    modifier = Modifier.size(40.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    if (message.content.isNotBlank()) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = message.content,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                lineHeightStyle = CenteredLineHeight,
+            ),
+            color = textColor,
+        )
+    }
+}
+
+@Composable
+private fun MediaDownloadOverlay(
+    downloadState: MediaDownloadState?,
+    fileSize: Long?,
+    modifier: Modifier = Modifier,
+) {
+    when (downloadState) {
+        is MediaDownloadState.Downloading -> {
+            Box(
+                modifier = modifier
+                    .size(48.dp)
+                    .background(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                val progress = downloadState.progress
+                if (progress != null) {
+                    CircularProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .size(28.dp)
+                            .semantics { contentDescription = "Downloading" },
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .semantics { contentDescription = "Downloading" },
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                    )
+                }
+            }
+        }
+        is MediaDownloadState.Failed -> {
+            val sizeLabel = remember(fileSize) { fileSize?.takeIf { it > 0L }?.let(::formatFileSize) }
+            Row(
+                modifier = modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Tap to retry",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "Tap to retry",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    if (sizeLabel != null) {
+                        Text(
+                            text = sizeLabel,
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
+        null -> {
+            val label = remember(fileSize) {
+                fileSize?.takeIf { it > 0L }?.let(::formatFileSize) ?: "Download"
+            }
+            Row(
+                modifier = modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = "Download",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = label,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UploadProgressBadge(
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(28.dp)
+            .background(
+                color = Color.Black.copy(alpha = 0.5f),
+                shape = CircleShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        CircularProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.size(20.dp),
+            color = Color.White,
+            strokeWidth = 2.dp,
+        )
+    }
+}
+
+@Composable
+private fun FailedSendOverlay(
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.35f))
+            .clickable { onRetry() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(
+                        color = Color.Black.copy(alpha = 0.6f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Retry sending",
+                    tint = Color.White,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Failed to send",
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
+    }
 }
 
 /**

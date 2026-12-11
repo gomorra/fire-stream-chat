@@ -61,6 +61,7 @@ data class MessageEnvelope(
         val key: String? = null,
         val iv: String? = null,
         val sha256: String? = null,
+        val inlineB64: String? = null,
     )
 
     fun encode(): String {
@@ -121,6 +122,7 @@ data class MessageEnvelope(
                     if (t.key != null) put("key", t.key)
                     if (t.iv != null) put("iv", t.iv)
                     if (t.sha256 != null) put("sha256", t.sha256)
+                    if (t.inlineB64 != null) put("inline", t.inlineB64)
                 },
             )
         }
@@ -162,7 +164,7 @@ data class MessageEnvelope(
     companion object {
         const val CURRENT_VERSION = 1
 
-        fun fromMessage(message: Message): MessageEnvelope {
+        fun fromMessage(message: Message, inlineThumbB64: String? = null): MessageEnvelope {
             val location = if (message.latitude != null && message.longitude != null) {
                 LocationPayload(message.latitude, message.longitude)
             } else {
@@ -202,13 +204,15 @@ data class MessageEnvelope(
             val hasThumb = message.mediaThumbnailUrl != null ||
                 message.thumbKey != null ||
                 message.thumbIv != null ||
-                message.thumbSha256 != null
+                message.thumbSha256 != null ||
+                inlineThumbB64 != null
             val thumb = if (hasThumb) {
                 ThumbPayload(
                     url = message.mediaThumbnailUrl,
                     key = message.thumbKey,
                     iv = message.thumbIv,
                     sha256 = message.thumbSha256,
+                    inlineB64 = inlineThumbB64,
                 )
             } else {
                 null
@@ -312,6 +316,7 @@ data class MessageEnvelope(
                         key = t.optStringOrNull("key"),
                         iv = t.optStringOrNull("iv"),
                         sha256 = t.optStringOrNull("sha256"),
+                        inlineB64 = t.optStringOrNull("inline"),
                     )
                 }
 

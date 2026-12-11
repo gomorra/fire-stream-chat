@@ -1,6 +1,7 @@
 package com.firestream.chat.domain.repository
 
 import com.firestream.chat.domain.model.ListDiff
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageAvailability
 import com.firestream.chat.domain.model.OnlineMedia
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface MessageRepository {
     val uploadProgress: StateFlow<Map<String, Float>>
+    val downloadStates: StateFlow<Map<String, MediaDownloadState>>
     fun getMessages(chatId: String): Flow<List<Message>>
     suspend fun sendMessage(chatId: String, content: String, replyToId: String? = null, mentions: List<String> = emptyList(), emojiSizes: Map<Int, Float> = emptyMap()): Result<Message>
     suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit>

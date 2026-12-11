@@ -21,6 +21,7 @@ import com.firestream.chat.domain.model.Chat
 import com.firestream.chat.data.remote.LinkPreviewSource
 import com.firestream.chat.data.remote.fcm.ActiveChatTracker
 import com.firestream.chat.domain.model.ListType
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageAvailability
 import com.firestream.chat.domain.model.MessageFilterType
@@ -181,6 +182,7 @@ class ChatViewModel @Inject constructor(
     internal val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     val uploadProgress: StateFlow<Map<String, Float>> = messageRepository.uploadProgress
+    val downloadStates: StateFlow<Map<String, MediaDownloadState>> = messageRepository.downloadStates
 
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>()
     internal val snackbarEvent: SharedFlow<SnackbarEvent> = _snackbarEvent.asSharedFlow()
@@ -697,6 +699,11 @@ class ChatViewModel @Inject constructor(
     fun downloadMedia(message: Message) {
         viewModelScope.launch(Dispatchers.IO) {
             messageRepository.downloadMedia(message, forceRestart = true)
+                .onFailure { e ->
+                    if (e !is CancellationException) {
+                        _snackbarEvent.emit(SnackbarEvent(AppError.from(e).message))
+                    }
+                }
         }
     }
 

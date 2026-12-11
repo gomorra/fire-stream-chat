@@ -8,6 +8,7 @@ import com.firestream.chat.data.local.entity.MessageRecord
 import com.firestream.chat.data.remote.source.AuthSource
 import com.firestream.chat.data.remote.source.MessageSource
 import com.firestream.chat.data.remote.source.RawMessage
+import com.firestream.chat.data.util.MediaFileManager
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -32,6 +33,8 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.signal.libsignal.protocol.message.CiphertextMessage
+import java.io.File
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
@@ -274,5 +277,88 @@ class MessageRepositorySyncDecryptTest {
         assertEquals("clip.mp4", record.fileName)
         assertEquals(4096L, record.fileSize)
         assertEquals("video/mp4", record.mimeType)
+    }
+
+    @Test
+    fun `reconcileRawMessage persists valid inline preview to localThumbUri for incoming IMAGE`() = runTest {
+        every { authSource.currentUserId } returns "uid1"
+        val previewBytes = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03)
+        val previewB64 = Base64.getEncoder().encodeToString(previewBytes)
+        val envelopeJson = MessageEnvelope.fromMessage(
+            Message(
+                id = "img1",
+                chatId = "chat1",
+                senderId = "peer1",
+                type = MessageType.IMAGE,
+                mediaUrl = "https://storage.example/media/chat1/img1.enc",
+                mediaKey = "mKey",
+                mediaIv = "mIv",
+                mediaSha256 = "mSha",
+            ),
+            inlineThumbB64 = previewB64,
+        ).encode()
+
+        val rawImage = incoming.copy(id = "img1", type = "IMAGE", mediaUrl = null)
+        coEvery { messageSource.fetchMessages("chat1") } returns listOf(rawImage)
+        coEvery { messageDao.getMessageById("img1") } returns null
+        coEvery { signalManager.decrypt("peer1", any()) } returns envelopeJson
+        val mediaFileManager = mockk<MediaFileManager>(relaxed = true)
+        val thumbFile = File("/files/thumbs/img1.jpg")
+        coEvery { mediaFileManager.saveLocalThumbnailBytes("img1", any()) } returns thumbFile
+
+        val repository = messageRepository(
+            messageDao = messageDao,
+            messageSource = messageSource,
+            authSource = authSource,
+            signalManager = signalManager,
+            mediaFileManager = mediaFileManager,
+        )
+
+        repository.syncAllChatMessages(listOf("chat1"))
+
+        coVerify(exactly = 1) {
+            mediaFileManager.saveLocalThumbnailBytes("img1", match { it.contentEquals(previewBytes) })
+        }
+        coVerify(exactly = 1) { messageDao.updateLocalThumbUri("img1", thumbFile.absolutePath) }
+        coVerify(exactly = 1) { messageDao.upsertRecord(match { it.id == "img1" }) }
+    }
+
+    @Test
+    fun `reconcileRawMessage ignores oversized or corrupt inline preview without breaking message delivery`() = runTest {
+        every { authSource.currentUserId } returns "uid1"
+        val oversizedB64 = Base64.getEncoder().encodeToString(ByteArray(8 * 1024 + 1) { 0x41 })
+        val envOversized = MessageEnvelope.fromMessage(
+            Message(id = "imgBig", type = MessageType.IMAGE, mediaUrl = "https://storage.example/big.enc", mediaKey = "k"),
+            inlineThumbB64 = oversizedB64,
+        ).encode()
+        val envCorrupt = MessageEnvelope.fromMessage(
+            Message(id = "imgBad", type = MessageType.IMAGE, mediaUrl = "https://storage.example/bad.enc", mediaKey = "k"),
+            inlineThumbB64 = "!!!not-valid-base64!!!",
+        ).encode()
+
+        val rawBig = incoming.copy(id = "imgBig", type = "IMAGE", mediaUrl = null)
+        val rawBad = incoming.copy(id = "imgBad", type = "IMAGE", mediaUrl = null, ciphertext = "cipher-2")
+        coEvery { messageSource.fetchMessages("chat1") } returns listOf(rawBig, rawBad)
+        coEvery { messageDao.getMessageById(any()) } returns null
+        coEvery { signalManager.decrypt("peer1", match { it.ciphertext == "cipher-1" }) } returns envOversized
+        coEvery { signalManager.decrypt("peer1", match { it.ciphertext == "cipher-2" }) } returns envCorrupt
+
+        val mediaFileManager = mockk<MediaFileManager>(relaxed = true)
+        val inserted = mutableListOf<MessageRecord>()
+        coEvery { messageDao.upsertRecord(any()) } answers { inserted += firstArg<MessageRecord>() }
+
+        val repository = messageRepository(
+            messageDao = messageDao,
+            messageSource = messageSource,
+            authSource = authSource,
+            signalManager = signalManager,
+            mediaFileManager = mediaFileManager,
+        )
+
+        repository.syncAllChatMessages(listOf("chat1"))
+
+        assertEquals(listOf("imgBig", "imgBad"), inserted.map { it.id })
+        coVerify(exactly = 0) { mediaFileManager.saveLocalThumbnailBytes(any(), any()) }
+        coVerify(exactly = 0) { messageDao.updateLocalThumbUri(any(), any()) }
     }
 }

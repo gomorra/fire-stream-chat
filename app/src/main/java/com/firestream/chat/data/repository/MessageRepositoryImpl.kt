@@ -101,6 +101,7 @@ import com.firestream.chat.data.util.rethrowIfCancellation
 import com.firestream.chat.data.worker.MediaBackfillScheduler
 import com.firestream.chat.domain.model.ChatNotReadyException
 import com.firestream.chat.domain.model.ListDiff
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.MediaLimitException
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageAvailability
@@ -154,6 +155,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -218,6 +220,8 @@ private const val LIST_MESSAGE_MERGE_WINDOW_MS = 10L * 60L * 1000L
 // is still being typed and what finds "Geschenk" inside "Geburtstagsgeschenk".
 private const val PARTIAL_MATCH_MIN_LENGTH = 2
 internal const val DECRYPT_ERROR_PLACEHOLDER = "[Encrypted message — unable to decrypt]"
+private const val MAX_INLINE_THUMB_RECEIVE_BYTES = 8 * 1024
+private const val MAX_INLINE_THUMB_B64_CHARS = 16 * 1024
 
 @Singleton
 class MessageRepositoryImpl @Inject constructor(
@@ -255,6 +259,8 @@ class MessageRepositoryImpl @Inject constructor(
     internal val receiveLocks = KeyedMutex<String>()
 
     override val uploadProgress: StateFlow<Map<String, Float>> = outboxSender.uploadProgress
+    override val downloadStates: StateFlow<Map<String, MediaDownloadState>>
+        get() = mediaFileManager.downloadStates
 
     // The block list is read once per backend snapshot on receive, and each
     // read was a round-trip to the backend. It goes through a short-lived cache:
@@ -564,6 +570,7 @@ class MessageRepositoryImpl @Inject constructor(
         // cannot interrupt between Signal decryption (which advances the ratchet)
         // and the Room insert (which records that decryption happened).
         withContext(NonCancellable) {
+            var inlineThumbB64: String? = null
             val message = when {
                 raw.deletedAt != null -> raw.toMessage("")
                 hasEncryptedEdit -> {
@@ -585,6 +592,7 @@ class MessageRepositoryImpl @Inject constructor(
                                 EncryptedMessage(raw.ciphertext, raw.signalType)
                             )
                             val origEnv = MessageEnvelope.decode(origDecrypted)
+                            inlineThumbB64 = origEnv.thumb?.inlineB64
                             baseHasValidContent = true
                             origEnv.applyTo(raw.toMessage(origEnv.body))
                         } catch (t: Throwable) {
@@ -643,6 +651,7 @@ class MessageRepositoryImpl @Inject constructor(
                                     EncryptedMessage(raw.ciphertext, raw.signalType)
                                 )
                                 val envelope = MessageEnvelope.decode(decrypted)
+                                inlineThumbB64 = envelope.thumb?.inlineB64
                                 envelope.applyTo(raw.toMessage(envelope.body))
                             }.getOrElse { raw.toMessage(raw.content) }
                             base.copy(
@@ -660,6 +669,7 @@ class MessageRepositoryImpl @Inject constructor(
                         EncryptedMessage(raw.ciphertext!!, raw.signalType!!)
                     )
                     val envelope = MessageEnvelope.decode(decrypted)
+                    inlineThumbB64 = envelope.thumb?.inlineB64
                     envelope.applyTo(raw.toMessage(envelope.body))
                 } catch (t: Throwable) {
                     Log.e(TAG, "reconcileRawMessage: decrypt failed for msg=${raw.id} sender=${raw.senderId} chat=$chatId", t)
@@ -683,21 +693,29 @@ class MessageRepositoryImpl @Inject constructor(
             // not the backend's to overwrite, and the partial entity cannot.
             writeRecord(MessageRecord.fromDomain(message), existing)
 
+            val savedThumbPath = persistInlineImagePreviewIfPresent(message, existing, inlineThumbB64)
+            val persistedMessage = if (savedThumbPath != null) {
+                message.copy(localThumbUri = savedThumbPath)
+            } else {
+                message
+            }
+
             // Auto-download media for incoming messages: foreground chat listener runs
             // in-process on downloadScope; background push routes through WorkManager so
             // Android 12+ process freezing cannot leave dead sockets in inFlightDownloads.
-            val needsMediaDownload = message.mediaUrl != null &&
-                !KlipyUrls.isMedia(message.mediaUrl) &&
+            val needsMediaDownload = persistedMessage.mediaUrl != null &&
+                !KlipyUrls.isMedia(persistedMessage.mediaUrl) &&
                 existing?.localUri == null &&
-                (message.type in AUTO_DOWNLOAD_TYPES || (message.type == MessageType.VOICE && message.isEncryptedMedia))
-            val needsThumbDownload = message.thumbKey != null &&
-                message.mediaThumbnailUrl != null &&
-                existing?.localThumbUri == null
+                (persistedMessage.type in AUTO_DOWNLOAD_TYPES || (persistedMessage.type == MessageType.VOICE && persistedMessage.isEncryptedMedia))
+            val needsThumbDownload = persistedMessage.thumbKey != null &&
+                persistedMessage.mediaThumbnailUrl != null &&
+                existing?.localThumbUri == null &&
+                savedThumbPath == null
             when (autoDownloadMode) {
                 AutoDownloadMode.NONE -> Unit
                 AutoDownloadMode.IN_PROCESS -> {
-                    if (needsMediaDownload) tryAutoDownload(message)
-                    if (needsThumbDownload) tryAutoDownloadThumbnail(message)
+                    if (needsMediaDownload) tryAutoDownload(persistedMessage)
+                    if (needsThumbDownload) tryAutoDownloadThumbnail(persistedMessage)
                 }
                 AutoDownloadMode.WORK_MANAGER -> {
                     if (needsMediaDownload || needsThumbDownload) {
@@ -707,12 +725,41 @@ class MessageRepositoryImpl @Inject constructor(
             }
 
             // Sync shared/unshared list to Room so ListsScreen updates immediately.
-            if (syncLists && message.type == MessageType.LIST && message.listId != null &&
-                (message.listDiff?.shared == true || message.listDiff?.unshared == true)
+            if (syncLists && persistedMessage.type == MessageType.LIST && persistedMessage.listId != null &&
+                (persistedMessage.listDiff?.shared == true || persistedMessage.listDiff?.unshared == true)
             ) {
-                listRepository.get().fetchAndCacheList(message.listId!!)
+                listRepository.get().fetchAndCacheList(persistedMessage.listId!!)
             }
-            message
+            persistedMessage
+        }
+    }
+
+    private suspend fun persistInlineImagePreviewIfPresent(
+        message: Message,
+        existing: MessageEntity?,
+        inlineB64: String?,
+    ): String? {
+        if (message.type != MessageType.IMAGE || existing?.localThumbUri != null || inlineB64.isNullOrBlank()) {
+            return null
+        }
+        val trimmed = inlineB64.trim()
+        if (trimmed.length > MAX_INLINE_THUMB_B64_CHARS) {
+            Log.w(TAG, "persistInlineImagePreviewIfPresent: oversized base64 payload (${trimmed.length} chars) for msg=${message.id}")
+            return null
+        }
+        return try {
+            val bytes = Base64.getDecoder().decode(trimmed)
+            if (bytes.isEmpty() || bytes.size > MAX_INLINE_THUMB_RECEIVE_BYTES) {
+                Log.w(TAG, "persistInlineImagePreviewIfPresent: invalid decoded length (${bytes.size} B) for msg=${message.id}")
+                return null
+            }
+            val file = mediaFileManager.saveLocalThumbnailBytes(message.id, bytes)
+            messageDao.updateLocalThumbUri(message.id, file.absolutePath)
+            file.absolutePath
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            Log.w(TAG, "persistInlineImagePreviewIfPresent: ignoring corrupt inline preview for msg=${message.id}", e)
+            null
         }
     }
 
@@ -1892,7 +1939,10 @@ class MessageRepositoryImpl @Inject constructor(
             ?.takeIf { it.startsWith("/") }
             ?.let(::File)
             ?.takeIf { it.isFile && it.canRead() }
-        if (existingReadable != null) return@resultOf existingReadable.absolutePath
+        if (existingReadable != null) {
+            mediaFileManager.clearDownloadState(message.id)
+            return@resultOf existingReadable.absolutePath
+        }
         val file = mediaFileManager.downloadForMessage(message, forceRestart = forceRestart)
             ?: throw IllegalStateException("Message ${message.id} has no downloadable media")
         messageDao.updateLocalUri(message.id, file.absolutePath)

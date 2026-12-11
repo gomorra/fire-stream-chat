@@ -1,6 +1,7 @@
 package com.firestream.chat.test.fakes
 
 import com.firestream.chat.domain.model.ListDiff
+import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageAvailability
 import com.firestream.chat.domain.model.MessageFilterType
@@ -27,6 +28,17 @@ internal class FakeMessageRepository : MessageRepository {
 
     private val _uploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     override val uploadProgress: StateFlow<Map<String, Float>> = _uploadProgress.asStateFlow()
+
+    private val _downloadStates = MutableStateFlow<Map<String, MediaDownloadState>>(emptyMap())
+    override val downloadStates: StateFlow<Map<String, MediaDownloadState>> = _downloadStates.asStateFlow()
+
+    fun emitDownloadState(messageId: String, state: MediaDownloadState?) {
+        _downloadStates.value = if (state == null) {
+            _downloadStates.value - messageId
+        } else {
+            _downloadStates.value + (messageId to state)
+        }
+    }
 
     var nextFailure: Throwable? = null
 
@@ -66,6 +78,7 @@ internal class FakeMessageRepository : MessageRepository {
         messagesByChat.value = emptyMap()
         starred.value = emptySet()
         _uploadProgress.value = emptyMap()
+        _downloadStates.value = emptyMap()
         nextFailure = null
         markAsReadCalls.clear()
         markAsDeliveredCalls.clear()

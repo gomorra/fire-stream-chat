@@ -51,6 +51,7 @@ import com.firestream.chat.data.util.KeyedMutex
 import com.firestream.chat.data.util.MediaFileManager
 import com.firestream.chat.data.util.MediaUploadLimiter
 import com.firestream.chat.data.util.VideoTranscoder
+import com.firestream.chat.data.util.rethrowIfCancellation
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -339,16 +340,17 @@ class OutboxSender @Inject constructor(
         // plaintext write with an `.enc` URL or vice versa).
         val mediaMatchesMode = stored.mediaUrl != null && (stored.mediaKey != null) == encryptMedia
         if (mediaMatchesMode) {
+            val withThumb = ensureInlineImagePreview(stored, encryptMedia)
             // If an earlier "Keep Original Images" attempt persisted the upload before
             // the concurrent local copy landed, retry the local copy without re-uploading.
-            if (stored.type == MessageType.IMAGE &&
-                stored.localUri != null &&
-                !outboxFiles.isDurable(stored.localUri) &&
+            if (withThumb.type == MessageType.IMAGE &&
+                withThumb.localUri != null &&
+                !outboxFiles.isDurable(withThumb.localUri) &&
                 preferencesDataStore.keepOriginalImagesFlow.first()
             ) {
-                return PreparedMedia(stored, pendingOriginalCopy = localUriOf(stored))
+                return PreparedMedia(withThumb, pendingOriginalCopy = localUriOf(withThumb))
             }
-            return PreparedMedia(stored)
+            return PreparedMedia(withThumb)
         }
         var row = if (stored.mediaUrl != null) {
             stored.copy(mediaUrl = null, mediaKey = null, mediaIv = null, mediaSha256 = null)
@@ -366,6 +368,7 @@ class OutboxSender @Inject constructor(
         if (row.type in LOCAL_FILE_TYPES && row.mediaWidth == null) {
             row = persist(encodeToLocalFile(row))
         }
+        row = ensureInlineImagePreview(row, encryptMedia)
         val thumbMatchesMode = row.mediaThumbnailUrl != null && (row.thumbKey != null) == encryptMedia
         if (row.type == MessageType.VIDEO && !thumbMatchesMode) {
             val thumbFile = videoTranscoder.extractThumbnail(localUriOf(row))
@@ -530,6 +533,7 @@ class OutboxSender @Inject constructor(
         val source = localUriOf(row)
         val encoded = imageCompressor.processImage(source, row.isHd)
         val encodedFileSize = encoded.file.length().takeIf { it > 0L }
+        val localThumbUri = generateAndSaveInlinePreview(row, source, encryptMedia) ?: row.localThumbUri
         val (mediaUrl, cipher) = try {
             upload(row, Uri.fromFile(encoded.file), LocalFormat.JPEG.mimeType, encryptMedia)
         } finally {
@@ -540,6 +544,7 @@ class OutboxSender @Inject constructor(
         // still renders — only its name says jpg.
         val uploaded = persist(
             row.copy(
+                localThumbUri = localThumbUri,
                 mediaWidth = encoded.width,
                 mediaHeight = encoded.height,
                 fileSize = encodedFileSize ?: cipher?.ciphertextSize?.takeIf { it > 0L } ?: row.fileSize,
@@ -550,6 +555,29 @@ class OutboxSender @Inject constructor(
             )
         )
         return PreparedMedia(row = uploaded, pendingOriginalCopy = source)
+    }
+
+    private suspend fun ensureInlineImagePreview(row: Message, encryptMedia: Boolean): Message {
+        if (!encryptMedia || row.type != MessageType.IMAGE || row.localThumbUri != null || row.localUri == null) {
+            return row
+        }
+        val path = generateAndSaveInlinePreview(row, localUriOf(row), encryptMedia = true) ?: return row
+        return persist(row.copy(localThumbUri = path))
+    }
+
+    private suspend fun generateAndSaveInlinePreview(
+        row: Message,
+        source: Uri,
+        encryptMedia: Boolean,
+    ): String? {
+        if (!encryptMedia || row.type != MessageType.IMAGE || row.localThumbUri != null) return null
+        return try {
+            val bytes = imageCompressor.generateInlinePreview(source) ?: return null
+            mediaFileManager.saveLocalThumbnailBytes(row.id, bytes).absolutePath
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            null
+        }
     }
 
     /** Uploads the row's local file unless an earlier attempt already uploaded in the matching encryption mode. */

@@ -215,4 +215,34 @@ class MessageEnvelopeTest {
         val stringVersion = """{"v":"1","kind":"MSG","body":"raw"}"""
         assertEquals(stringVersion, MessageEnvelope.decode(stringVersion).body)
     }
+
+    @Test
+    fun `ThumbPayload inlineB64 round-trips, omits inline key when null, and ignores unknown thumb keys`() {
+        val withInline = MessageEnvelope.fromMessage(
+            Message(
+                type = MessageType.IMAGE,
+                mediaUrl = "https://storage.example/img.enc",
+                mediaKey = "k",
+                mediaIv = "iv",
+                mediaSha256 = "sha",
+            ),
+            inlineThumbB64 = "UklGRg==",
+        )
+        val jsonWithInline = withInline.encode()
+        assertTrue(jsonWithInline.contains(""""inline":"UklGRg==""""))
+        val decodedWithInline = MessageEnvelope.decode(jsonWithInline)
+        assertEquals("UklGRg==", decodedWithInline.thumb?.inlineB64)
+
+        val withoutInline = MessageEnvelope(
+            thumb = MessageEnvelope.ThumbPayload(url = "https://storage.example/t.enc", key = "tk"),
+        )
+        val jsonWithoutInline = withoutInline.encode()
+        assertFalse(jsonWithoutInline.contains(""""inline""""))
+        assertNull(MessageEnvelope.decode(jsonWithoutInline).thumb?.inlineB64)
+
+        val withUnknownAndNullInline = """{"v":1,"kind":"MSG","thumb":{"url":"https://t","inline":null,"futureField":123}}"""
+        val decodedUnknown = MessageEnvelope.decode(withUnknownAndNullInline)
+        assertEquals("https://t", decodedUnknown.thumb?.url)
+        assertNull(decodedUnknown.thumb?.inlineB64)
+    }
 }
