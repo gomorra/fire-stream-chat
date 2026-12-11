@@ -220,16 +220,21 @@ class OutboxSender @Inject constructor(
                     messageWriter.write(row, encrypted, ifAbsent = isReattempt)
                 } catch (t: Throwable) {
                     // If the concurrent original copy completed cleanly, persist the
-                    // completed upload + durable localUri so the retry skips re-uploading.
+                    // durable localUri alongside the already-persisted upload fields
+                    // so the retry skips both re-uploading and re-copying.
                     val copied = runCatching { copyDeferred.await() }.getOrNull()
                     if (copied != null) {
                         runCatching { persist(row.copy(localUri = copied.absolutePath)) }
                     }
                     throw t
                 }
-                val localFile = copyDeferred.await()
-                val rowWithLocal = persist(row.copy(localUri = localFile.absolutePath))
-                finalizeSent(rowWithLocal, remoteId)
+                val localFile = runCatching { copyDeferred.await() }.getOrNull()
+                val finalRow = if (localFile != null) {
+                    persist(row.copy(localUri = localFile.absolutePath))
+                } else {
+                    row
+                }
+                finalizeSent(finalRow, remoteId)
             }
         }
     }
@@ -333,7 +338,18 @@ class OutboxSender @Inject constructor(
         // the current mode (so toggling E2EE between retries never pairs a
         // plaintext write with an `.enc` URL or vice versa).
         val mediaMatchesMode = stored.mediaUrl != null && (stored.mediaKey != null) == encryptMedia
-        if (mediaMatchesMode) return PreparedMedia(stored)
+        if (mediaMatchesMode) {
+            // If an earlier "Keep Original Images" attempt persisted the upload before
+            // the concurrent local copy landed, retry the local copy without re-uploading.
+            if (stored.type == MessageType.IMAGE &&
+                stored.localUri != null &&
+                !outboxFiles.isDurable(stored.localUri) &&
+                preferencesDataStore.keepOriginalImagesFlow.first()
+            ) {
+                return PreparedMedia(stored, pendingOriginalCopy = localUriOf(stored))
+            }
+            return PreparedMedia(stored)
+        }
         var row = if (stored.mediaUrl != null) {
             stored.copy(mediaUrl = null, mediaKey = null, mediaIv = null, mediaSha256 = null)
         } else {
@@ -505,10 +521,10 @@ class OutboxSender @Inject constructor(
      * HD setting, the media dir — what this user's own bubble shows and what the
      * SENT row keeps — the untouched input.
      *
-     * Returns [PreparedMedia.pendingOriginalCopy] so [send] runs `copyToLocal`
-     * concurrently with encryption + message write and persists the completed
-     * row only once both upload and copy have landed. If upload fails, nothing
-     * is persisted so a retry starts cleanly.
+     * Persists the completed upload before returning [PreparedMedia.pendingOriginalCopy]
+     * so [send] can run `copyToLocal` concurrently with encryption + message write
+     * without re-uploading (or desyncing E2EE media keys) on retry. If upload fails,
+     * nothing is persisted so a retry starts cleanly.
      */
     private suspend fun uploadKeepingOriginal(row: Message, encryptMedia: Boolean): PreparedMedia {
         val source = localUriOf(row)
@@ -522,14 +538,16 @@ class OutboxSender @Inject constructor(
         // The input as it is, whatever it is: the media dir names every image
         // `.jpg`, and every decoder here sniffs the bytes, so a PNG or HEIC pick
         // still renders — only its name says jpg.
-        val uploaded = row.copy(
-            mediaWidth = encoded.width,
-            mediaHeight = encoded.height,
-            fileSize = encodedFileSize ?: cipher?.ciphertextSize?.takeIf { it > 0L } ?: row.fileSize,
-            mediaUrl = mediaUrl,
-            mediaKey = cipher?.keyB64,
-            mediaIv = cipher?.ivB64,
-            mediaSha256 = cipher?.sha256B64,
+        val uploaded = persist(
+            row.copy(
+                mediaWidth = encoded.width,
+                mediaHeight = encoded.height,
+                fileSize = encodedFileSize ?: cipher?.ciphertextSize?.takeIf { it > 0L } ?: row.fileSize,
+                mediaUrl = mediaUrl,
+                mediaKey = cipher?.keyB64,
+                mediaIv = cipher?.ivB64,
+                mediaSha256 = cipher?.sha256B64,
+            )
         )
         return PreparedMedia(row = uploaded, pendingOriginalCopy = source)
     }

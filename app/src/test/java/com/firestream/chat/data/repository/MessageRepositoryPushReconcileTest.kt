@@ -26,8 +26,12 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -45,6 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * (offline outbox step 8, half 1). The download runs on the repository's own IO
  * scope, so the verifications that wait on it carry a timeout.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class MessageRepositoryPushReconcileTest {
 
     private val messageDao = mockk<MessageDao>(relaxed = true)
@@ -304,7 +309,8 @@ class MessageRepositoryPushReconcileTest {
         every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) } throws IOException("network went away")
 
-        repository.getMessages(CHAT).first()
+        backgroundScope.launch { repository.getMessages(CHAT).collect() }
+        runCurrent()
 
         coVerify(timeout = 2_000, exactly = 1) { mediaBackfillScheduler.retryDownloads() }
         coVerify(exactly = 0) { messageDao.updateLocalUri("m1", any()) }
@@ -316,7 +322,8 @@ class MessageRepositoryPushReconcileTest {
         every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) } returns File("/tmp/m1.jpg")
 
-        repository.getMessages(CHAT).first()
+        backgroundScope.launch { repository.getMessages(CHAT).collect() }
+        runCurrent()
 
         coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", any()) }
         coVerify(exactly = 0) { mediaBackfillScheduler.retryDownloads() }
@@ -331,7 +338,8 @@ class MessageRepositoryPushReconcileTest {
         every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(sticker))
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) } returns null
 
-        repository.getMessages(CHAT).first()
+        backgroundScope.launch { repository.getMessages(CHAT).collect() }
+        runCurrent()
 
         coVerify(timeout = 2_000) { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { messageDao.updateLocalUri(any(), any()) }
@@ -349,7 +357,8 @@ class MessageRepositoryPushReconcileTest {
         val saved = File("/data/files/stickers/sticker.webp")
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) } returns saved
 
-        repository.getMessages(CHAT).first()
+        backgroundScope.launch { repository.getMessages(CHAT).collect() }
+        runCurrent()
 
         coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", saved.absolutePath) }
     }
@@ -362,7 +371,8 @@ class MessageRepositoryPushReconcileTest {
         every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
         every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
 
-        repository.getMessages(CHAT).first()
+        backgroundScope.launch { repository.getMessages(CHAT).collect() }
+        runCurrent()
 
         coVerify(timeout = 2_000, exactly = 1) { mediaBackfillScheduler.retryDownloads() }
         coVerify(exactly = 0) { mediaFileManager.downloadFor(any(), any(), any(), any(), any(), any(), any()) }

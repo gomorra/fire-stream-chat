@@ -31,15 +31,22 @@ import com.firestream.chat.domain.util.KlipyUrls
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -124,7 +131,13 @@ class MediaFileManager internal constructor(
         }
     }
 
+    private class EncPartLock {
+        val mutex = Mutex()
+        var users = 0
+    }
+
     private val inFlightDownloads = ConcurrentHashMap<String, InFlightDownload>()
+    private val encPartLocks = HashMap<String, EncPartLock>()
 
     @Suppress("DEPRECATION")
     private val mediaRoot: File by lazy {
@@ -183,6 +196,8 @@ class MediaFileManager internal constructor(
                     }
                 } catch (e: Exception) {
                     e.rethrowIfCancellation()
+                    currentCoroutineContext().ensureActive()
+                    if (flight.wasReplaced) throw CancellationException("Stalled download replaced")
                     val decPart = File.createTempFile("legacy_dec_${messageId}_", ".$extension", context.cacheDir)
                     try {
                         if (!legacyMediaBackupFetcher.downloadAndDecrypt(backupMessageId, decPart)) {
@@ -241,15 +256,12 @@ class MediaFileManager internal constructor(
         if (target.exists()) return@withContext target
         deduplicated("thumb:$messageId", forceRestart = forceRestart) { flight ->
             if (target.exists()) return@deduplicated target
-            val encPart = encPartFile("thumb_$messageId")
-            try {
+            withEncPartFile("thumb_$messageId", flight) { encPart, isShared ->
                 fetchToResumableFile(thumbnailUrl, encPart, flight)
-                MediaCrypto.decryptFile(encPart, target, encryption.key, encryption.iv, encryption.sha256)
-                encPart.delete()
+                decryptAndCleanupEncPart(encPart, isShared, flight) {
+                    MediaCrypto.decryptFile(encPart, target, encryption.key, encryption.iv, encryption.sha256)
+                }
                 target
-            } catch (e: SecurityException) {
-                encPart.delete()
-                throw e
             }
         }
     }
@@ -411,15 +423,12 @@ class MediaFileManager internal constructor(
         if (target.exists()) return@withContext target
         deduplicated(messageId, forceRestart = forceRestart) { flight ->
             if (target.exists()) return@deduplicated target
-            val encPart = encPartFile(messageId)
-            try {
+            withEncPartFile(messageId, flight) { encPart, isShared ->
                 fetchToResumableFile(mediaUrl, encPart, flight)
-                MediaCrypto.decryptFile(encPart, target, encryption.key, encryption.iv, encryption.sha256)
-                encPart.delete()
+                decryptAndCleanupEncPart(encPart, isShared, flight) {
+                    MediaCrypto.decryptFile(encPart, target, encryption.key, encryption.iv, encryption.sha256)
+                }
                 target
-            } catch (e: SecurityException) {
-                encPart.delete()
-                throw e
             }
         }
     }
@@ -444,19 +453,16 @@ class MediaFileManager internal constructor(
         if (isReadableFile(localFile)) return@withContext localFile
         deduplicated(messageId, forceRestart = forceRestart) { flight ->
             if (isReadableFile(localFile)) return@deduplicated localFile
-            val encPart = encPartFile(messageId)
-            try {
+            withEncPartFile(messageId, flight) { encPart, isShared ->
                 fetchToResumableFile(mediaUrl, encPart, flight)
-                encPart.inputStream().use { input ->
-                    writeViaMediaStore(localFile.name, mimeFromExtension(extension)) { output ->
-                        MediaCrypto.decryptStream(input, output, encryption.key, encryption.iv, encryption.sha256)
+                decryptAndCleanupEncPart(encPart, isShared, flight) {
+                    encPart.inputStream().use { input ->
+                        writeViaMediaStore(localFile.name, mimeFromExtension(extension)) { output ->
+                            MediaCrypto.decryptStream(input, output, encryption.key, encryption.iv, encryption.sha256)
+                        }
                     }
                 }
-                encPart.delete()
                 localFile
-            } catch (e: SecurityException) {
-                encPart.delete()
-                throw e
             }
         }
     }
@@ -474,7 +480,9 @@ class MediaFileManager internal constructor(
             if (isReadableFile(target)) return@withContext target
             deduplicated(messageId, forceRestart = forceRestart) { flight ->
                 if (isReadableFile(target)) return@deduplicated target
-                val partial = File(target.parentFile, "${target.name}.part")
+                target.parentFile?.mkdirs()
+                val partialPrefix = "${target.name}.".let { if (it.length < 3) it.padEnd(3, '_') else it }
+                val partial = File.createTempFile(partialPrefix, ".part", target.parentFile)
                 try {
                     try {
                         fetch(mediaUrl, flight) { input ->
@@ -482,6 +490,8 @@ class MediaFileManager internal constructor(
                         }
                     } catch (e: Exception) {
                         e.rethrowIfCancellation()
+                        currentCoroutineContext().ensureActive()
+                        if (flight.wasReplaced) throw CancellationException("Stalled download replaced")
                         partial.delete()
                         if (!legacyMediaBackupFetcher.downloadAndDecrypt(backupMessageId, partial)) {
                             throw e
@@ -536,29 +546,51 @@ class MediaFileManager internal constructor(
             val deferred = CompletableDeferred<File>()
             val flightJob = Job(currentCoroutineContext()[Job])
             val flight = InFlightDownload(deferred, flightJob, clock)
-            flightJob.invokeOnCompletion { cause ->
-                if (cause != null) flight.cancelCall()
-            }
             if (inFlightDownloads.putIfAbsent(key, flight) != null) {
                 flightJob.complete()
                 continue
             }
 
-            var replaced = false
             try {
                 val result = withContext(flightJob) {
-                    download(flight)
+                    coroutineScope {
+                        // Trigger OkHttp Call.cancel() synchronously as soon as flightJob enters
+                        // Cancelling state — Job.invokeOnCompletion(onCancelling = false) would wait
+                        // until blocking call.execute()/read() already returned, deadlocking cancel.
+                        val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                            suspendCancellableCoroutine<Unit> { cont ->
+                                cont.invokeOnCancellation {
+                                    if (flightJob.isCancelled) flight.cancelCall()
+                                }
+                            }
+                        }
+                        try {
+                            download(flight)
+                        } finally {
+                            cancelWatcher.cancel()
+                        }
+                    }
                 }
+                inFlightDownloads.remove(key, flight)
                 deferred.complete(result)
                 return result
             } catch (t: Throwable) {
+                inFlightDownloads.remove(key, flight)
                 // OkHttp Call.cancel() aborts blocking execute()/read() with IOException("Canceled")
-                // rather than CancellationException. When forceRestart replaced this stalled flight,
-                // signal cancellation to any waiters so both they and this caller seamlessly join
-                // the replacement flight instead of observing a spurious IO failure.
-                replaced = flight.wasReplaced
-                if (replaced) {
+                // rather than CancellationException. When forceRestart replaced this stalled flight OR
+                // the first caller itself was cancelled, complete the shared deferred with
+                // CancellationException so active waiters never inherit a spurious IO failure and
+                // instead loop to start/join a fresh download.
+                if (flight.wasReplaced) {
                     deferred.completeExceptionally(CancellationException("Stalled download replaced"))
+                    if (!currentCoroutineContext().isActive) {
+                        throw CancellationException("Download cancelled", t)
+                    }
+                } else if (flightJob.isCancelled) {
+                    val cancelEx = (t as? CancellationException)
+                        ?: CancellationException("Download caller cancelled", t)
+                    deferred.completeExceptionally(cancelEx)
+                    throw cancelEx
                 } else {
                     deferred.completeExceptionally(t)
                     throw t
@@ -568,6 +600,55 @@ class MediaFileManager internal constructor(
                 flightJob.complete()
             }
         }
+    }
+
+    private inline fun <T> withEncPartFile(
+        partKey: String,
+        flight: InFlightDownload,
+        block: (encPart: File, isShared: Boolean) -> T,
+    ): T {
+        val lock = synchronized(encPartLocks) {
+            encPartLocks.getOrPut(partKey) { EncPartLock() }.also { it.users++ }
+        }
+        val acquired = lock.mutex.tryLock(flight)
+        var encPart: File? = null
+        return try {
+            encPart = if (acquired) {
+                encPartFile(partKey)
+            } else {
+                val prefix = "${sanitizeId(partKey)}.".let { if (it.length < 3) it.padEnd(3, '_') else it }
+                File.createTempFile(prefix, ".enc.part", downloadsDir)
+            }
+            block(encPart, acquired)
+        } finally {
+            if (!acquired) {
+                encPart?.delete()
+            } else {
+                lock.mutex.unlock(flight)
+            }
+            synchronized(encPartLocks) {
+                if (--lock.users == 0) encPartLocks.remove(partKey)
+            }
+        }
+    }
+
+    private inline fun <T> decryptAndCleanupEncPart(
+        encPart: File,
+        isShared: Boolean,
+        flight: InFlightDownload,
+        decrypt: () -> T,
+    ): T {
+        val result = try {
+            decrypt()
+        } catch (e: SecurityException) {
+            if (isShared && !flight.wasReplaced) encPart.delete()
+            throw e
+        } catch (e: EOFException) {
+            if (isShared && !flight.wasReplaced) encPart.delete()
+            throw e
+        }
+        if (isShared && !flight.wasReplaced) encPart.delete()
+        return result
     }
 
     /**

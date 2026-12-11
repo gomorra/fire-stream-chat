@@ -668,7 +668,7 @@ class OutboxSenderTest {
     // ── keep original images ────────────────────────────────────────────────
 
     @Test
-    fun `with keep-original on, the media dir gets the input and the backend the encoding, in one persisted step`() = runTest {
+    fun `with keep-original on, the media dir gets the input and the backend the encoding, across persisted resume points`() = runTest {
         every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
         val compressed = File.createTempFile("img_", ".jpg")
         val sourceUri = mockk<Uri>(relaxed = true)
@@ -687,12 +687,15 @@ class OutboxSenderTest {
         coVerify(exactly = 1) { storageSource.uploadMedia("chat1", "img1", encodedUri, "image/jpeg", any()) }
         coVerify(exactly = 1) { mediaFileManager.copyToLocal("chat1", "img1", sourceUri, "jpg") }
         assertEquals(listOf(Upload("img1", "image/jpeg", reportsProgress = true)), uploads)
-        // One resume point, holding the local file, the sent dimensions and the URL together, then SENT.
-        assertEquals(listOf("SENDING", "SENT"), persisted.map { it.status })
-        assertEquals("/media/img1.jpg", persisted[0].localUri)
+        // Two SENDING resume points: first upload URL + dimensions (before concurrent
+        // local copy so retries never re-upload/desync keys), then durable local file, then SENT.
+        assertEquals(listOf("SENDING", "SENDING", "SENT"), persisted.map { it.status })
         assertEquals(800, persisted[0].mediaWidth)
         assertEquals(600, persisted[0].mediaHeight)
         assertEquals("https://storage.example/img1", persisted[0].mediaUrl)
+        assertEquals("/media/img1.jpg", persisted[1].localUri)
+        assertEquals(800, persisted[1].mediaWidth)
+        assertEquals("https://storage.example/img1", persisted[1].mediaUrl)
         assertEquals("https://storage.example/img1", writes.single().mediaUrl)
         assertFalse("encoder output in cacheDir is cleaned up", compressed.exists())
         assertEquals("/media/img1.jpg", stored("img1").localUri)
@@ -1337,6 +1340,100 @@ class OutboxSenderTest {
         assertEquals("/media/imgKo.jpg", stored("imgKo").localUri)
         assertEquals(4_321L, stored("imgKo").fileSize)
         coVerify(exactly = 1) { outboxFiles.delete("imgKo") }
+    }
+
+    @Test
+    fun `E2EE keep-original persists upload before write so failing both copy and write never re-uploads or desyncs keys on retry`() = runTest {
+        every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
+        val compressed = File.createTempFile("img_e2ee_ko_", ".jpg").apply {
+            writeBytes(ByteArray(2_048) { 0x1B })
+        }
+        val sourceUri = mockk<Uri>(relaxed = true)
+        val encodedUri = mockk<Uri>(relaxed = true)
+        every { Uri.parse("content://picker/orig-e2ee") } returns sourceUri
+        every { Uri.fromFile(compressed) } returns encodedUri
+        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+            ImageResult(compressed, width = 1080, height = 720, mimeType = "image/jpeg")
+
+        val capturedEnvelope = slot<String>()
+        coEvery { signalManager.encrypt("peer1", capture(capturedEnvelope)) } returns
+            EncryptedMessage("cipher-ko-1", signalType = 3, peerIdentity = "id-1")
+
+        // Attempt 1: both copyToLocal and messageWriter.write fail.
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgE2eeKo", sourceUri, "jpg") } throws
+            IOException("MediaStore busy")
+        coEvery { anyEncryptedWrite() } throws IOException("network offline")
+
+        store(
+            sending("imgE2eeKo", MessageType.IMAGE, localUri = "content://picker/orig-e2ee"),
+            target = SendTarget.Peer("peer1"),
+        )
+        val encrypting = newSender(buildEncrypts = true)
+
+        assertTrue(runCatching { encrypting.send("imgE2eeKo") }.exceptionOrNull() is IOException)
+        val afterAttempt1 = rows.getValue("imgE2eeKo")
+        assertEquals("https://storage.example/imgE2eeKo.enc", afterAttempt1.mediaUrl)
+        assertEquals("key-imgE2eeKo", afterAttempt1.mediaKey)
+        assertEquals("iv-imgE2eeKo", afterAttempt1.mediaIv)
+        assertEquals("sha-imgE2eeKo", afterAttempt1.mediaSha256)
+        assertEquals(1080, afterAttempt1.mediaWidth)
+        assertEquals("cipher-ko-1", afterAttempt1.outboxCiphertext)
+
+        // Attempt 2: both copyToLocal and messageWriter.write succeed.
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgE2eeKo", sourceUri, "jpg") } returns
+            File("/media/imgE2eeKo.jpg")
+        recordEncryptedWrites()
+
+        val sent = encrypting.send("imgE2eeKo")
+
+        assertEquals("Only 1 upload must occur across retry", 1, uploads.size)
+        coVerify(exactly = 1) { storageSource.uploadEncryptedMedia(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { outboxFiles.encryptToTempFile(any(), any()) }
+        coVerify(exactly = 1) { signalManager.encrypt(any(), any()) }
+        coVerify(exactly = 2) { mediaFileManager.copyToLocal("chat1", "imgE2eeKo", sourceUri, "jpg") }
+
+        val env = MessageEnvelope.decode(capturedEnvelope.captured)
+        assertEquals("https://storage.example/imgE2eeKo.enc", env.media?.url)
+        assertEquals("key-imgE2eeKo", env.media?.key)
+        assertEquals("iv-imgE2eeKo", env.media?.iv)
+        assertEquals("sha-imgE2eeKo", env.media?.sha256)
+
+        assertEquals(MessageStatus.SENT, sent.status)
+        assertEquals(MessageStatus.SENT, stored("imgE2eeKo").status)
+        assertEquals("/media/imgE2eeKo.jpg", stored("imgE2eeKo").localUri)
+        assertTrue(writes.single().ifAbsent)
+    }
+
+    @Test
+    fun `E2EE keep-original succeeds with SENT when message write succeeds even if copyToLocal throws`() = runTest {
+        every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
+        val compressed = File.createTempFile("img_e2ee_copyfail_", ".jpg").apply {
+            writeBytes(ByteArray(1_024) { 0x3C })
+        }
+        val sourceUri = mockk<Uri>(relaxed = true)
+        val encodedUri = mockk<Uri>(relaxed = true)
+        every { Uri.parse("content://picker/orig-copyfail") } returns sourceUri
+        every { Uri.fromFile(compressed) } returns encodedUri
+        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+            ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
+        coEvery { signalManager.encrypt("peer1", any()) } returns
+            EncryptedMessage("cipher-ko-2", signalType = 3, peerIdentity = "id-1")
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgKoCopyFail", sourceUri, "jpg") } throws
+            Exception("Failed to create MediaStore entry")
+
+        store(
+            sending("imgKoCopyFail", MessageType.IMAGE, localUri = "content://picker/orig-copyfail"),
+            target = SendTarget.Peer("peer1"),
+        )
+
+        val sent = newSender(buildEncrypts = true).send("imgKoCopyFail")
+
+        assertEquals(MessageStatus.SENT, sent.status)
+        assertEquals(MessageStatus.SENT, stored("imgKoCopyFail").status)
+        assertNull("Non-durable staged URI must not remain on SENT row", stored("imgKoCopyFail").localUri)
+        assertEquals(1, writes.size)
+        coVerify(exactly = 1) { outboxFiles.delete("imgKoCopyFail") }
+        coVerify(exactly = 1) { chatDao.updateLastMessage("chat1", "imgKoCopyFail", "preview", 1_000L) }
     }
 }
 

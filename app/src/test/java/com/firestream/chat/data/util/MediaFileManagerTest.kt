@@ -16,12 +16,17 @@ import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import com.firestream.chat.data.backup.LegacyMediaBackupFetcher
 import com.firestream.chat.data.crypto.MediaCrypto
 import com.firestream.chat.data.crypto.MediaEncryptionParams
 import com.firestream.chat.data.sticker.StickerDownloads
+import com.firestream.chat.domain.model.Message
+import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -46,9 +51,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.FilterOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -804,5 +812,289 @@ class MediaFileManagerTest {
 
         assertFalse(oldFile.exists())
         assertTrue(freshFile.exists())
+    }
+
+    @Test
+    fun `first caller cancelling mid-transfer lets second waiter complete via fresh download without inheriting IOException`() = runTest {
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val requestCount = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requestCount.getAndIncrement() == 0) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(200).setBody("stale-first-response")
+                } else {
+                    MockResponse().setResponseCode(200).setBody("fresh-waiter-response")
+                }
+            }
+        }
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val msg = Message(
+                id = "cancelWait1",
+                chatId = "c1",
+                senderId = "u1",
+                content = "",
+                type = MessageType.DOCUMENT,
+                mediaUrl = server.url("/media/c1/cancelWait1.txt").toString(),
+                fileName = "doc.txt",
+                mimeType = "text/plain",
+                status = MessageStatus.SENT,
+                timestamp = 1L,
+            )
+
+            val firstJob = launch(Dispatchers.IO) { realManager.downloadForMessage(msg) }
+            assertTrue("First request never reached server", firstStarted.await(3, TimeUnit.SECONDS))
+
+            val secondJob = async(Dispatchers.IO) { realManager.downloadForMessage(msg) }
+            withContext(Dispatchers.IO) { Thread.sleep(50) }
+            assertEquals(1, requestCount.get())
+
+            firstJob.cancelAndJoin()
+            val file = withContext(Dispatchers.IO) {
+                withTimeout(5_000L) { secondJob.await() }
+            }!!
+
+            assertEquals("fresh-waiter-response", file.readText())
+            assertEquals(2, requestCount.get())
+            file.delete()
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `forceRestart past 500ms cancel wait isolates Flight 2 temp file while Flight 1 is still unwinding`() = runTest {
+        val plain = ByteArray(16_384) { (it % 199).toByte() }
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+
+        val captured1 = ByteArrayOutputStream()
+        val captured2 = ByteArrayOutputStream()
+        val streamIndex = AtomicInteger(0)
+        val flight1InDecrypt = CountDownLatch(1)
+        val releaseFlight1 = CountDownLatch(1)
+        val flight1StreamClosed = CountDownLatch(1)
+        val flight1BlockedOnce = AtomicBoolean(false)
+
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } answers {
+            if (streamIndex.getAndIncrement() == 0) {
+                object : FilterOutputStream(captured1) {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (flight1BlockedOnce.compareAndSet(false, true)) {
+                            flight1InDecrypt.countDown()
+                            releaseFlight1.await(5, TimeUnit.SECONDS)
+                        }
+                        out.write(b, off, len)
+                    }
+
+                    override fun close() {
+                        try {
+                            super.close()
+                        } finally {
+                            flight1StreamClosed.countDown()
+                        }
+                    }
+                }
+            } else {
+                captured2
+            }
+        }
+        every { resolver.update(rowUri, any(), null, null) } returns 1
+
+        val flight2Requested = CountDownLatch(1)
+        val allowFlight2Response = CountDownLatch(1)
+        val requestCount = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requestCount.getAndIncrement() == 0) {
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes))
+                } else {
+                    flight2Requested.countDown()
+                    allowFlight2Response.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes))
+                }
+            }
+        }
+        server.start()
+        val now = AtomicLong(1_000L)
+        try {
+            val realManager = MediaFileManager(
+                context = context,
+                httpClient = OkHttpClient(),
+                documentFiles = DocumentFiles(context),
+                stickerDownloads = stickerDownloads,
+                legacyMediaBackupFetcher = legacyMediaBackupFetcher,
+                clock = now::get,
+                staleDownloadThresholdMs = 10_000L,
+            )
+            val url = server.url("/media/c1/slowUnwind.enc").toString()
+            val enc = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64)
+
+            val firstJob = launch(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "slowUnwind", MessageType.IMAGE, url, null, "image/jpeg", null,
+                    encryption = enc,
+                )
+            }
+            assertTrue("Flight 1 never reached decrypt", flight1InDecrypt.await(3, TimeUnit.SECONDS))
+
+            // Advance clock past stale threshold; Flight 1 is blocked > 500 ms inside decryptStream.
+            now.addAndGet(11_000L)
+            val secondJob = async(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "slowUnwind", MessageType.IMAGE, url, null, "image/jpeg", null,
+                    encryption = enc, forceRestart = true,
+                )
+            }
+            assertTrue("Flight 2 never started after 500ms timeout", flight2Requested.await(3, TimeUnit.SECONDS))
+
+            // Unwind Flight 1 while Flight 2 is mid-transfer — must not corrupt or delete Flight 2's file.
+            releaseFlight1.countDown()
+            assertTrue("Flight 1 never finished unwinding", flight1StreamClosed.await(3, TimeUnit.SECONDS))
+
+            allowFlight2Response.countDown()
+            val result = withContext(Dispatchers.IO) { withTimeout(5_000L) { secondJob.await() } }!!
+            withContext(Dispatchers.IO) { withTimeout(5_000L) { firstJob.join() } }
+
+            assertEquals("slowUnwind.jpg", result.name)
+            assertArrayEquals(plain, captured2.toByteArray())
+            val downloadsDir = File(realContext.cacheDir, MediaFileManager.DOWNLOADS_FOLDER)
+            val isolatedTempFiles = downloadsDir.listFiles { f -> f.name.startsWith("slowUnwind.") && f.name != "slowUnwind.enc.part" }
+            assertTrue("Isolated enc.part temp file must be cleaned up", isolatedTempFiles.isNullOrEmpty())
+        } finally {
+            releaseFlight1.countDown()
+            allowFlight2Response.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `cancelled downloadToFile does not fall back to legacyMediaBackupFetcher`() = runTest {
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val requestCount = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requestCount.getAndIncrement() == 0) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(200).setBody("blocked")
+                } else {
+                    MockResponse().setResponseCode(200).setBody("replaced-ok")
+                }
+            }
+        }
+        server.start()
+        val now = AtomicLong(1_000L)
+        try {
+            val realManager = MediaFileManager(
+                context = context,
+                httpClient = OkHttpClient(),
+                documentFiles = DocumentFiles(context),
+                stickerDownloads = stickerDownloads,
+                legacyMediaBackupFetcher = legacyMediaBackupFetcher,
+                clock = now::get,
+                staleDownloadThresholdMs = 10_000L,
+            )
+
+            // 1. Caller cancellation mid-transfer
+            val cancelUrl = server.url("/media/c1/cancelDoc.txt").toString()
+            val cancelledJob = launch(Dispatchers.IO) {
+                realManager.downloadFor("c1", "cancelDoc", MessageType.DOCUMENT, cancelUrl, "a.txt", "text/plain", null)
+            }
+            assertTrue(firstStarted.await(3, TimeUnit.SECONDS))
+            cancelledJob.cancelAndJoin()
+
+            // 2. forceRestart replacement mid-transfer
+            val stalledStarted = CountDownLatch(1)
+            val releaseStalled = CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                private val count = AtomicInteger(0)
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return if (count.getAndIncrement() == 0) {
+                        stalledStarted.countDown()
+                        releaseStalled.await(5, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(200).setBody("stalled")
+                    } else {
+                        MockResponse().setResponseCode(200).setBody("replaced-ok")
+                    }
+                }
+            }
+            val replaceUrl = server.url("/media/c1/replacedDoc.txt").toString()
+            val stalledJob = launch(Dispatchers.IO) {
+                realManager.downloadFor("c1", "replacedDoc", MessageType.DOCUMENT, replaceUrl, "b.txt", "text/plain", null)
+            }
+            assertTrue(stalledStarted.await(3, TimeUnit.SECONDS))
+
+            now.addAndGet(11_000L)
+            val file = withContext(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "replacedDoc", MessageType.DOCUMENT, replaceUrl, "b.txt", "text/plain", null,
+                    forceRestart = true,
+                )
+            }!!
+            releaseStalled.countDown()
+            stalledJob.join()
+
+            assertEquals("replaced-ok", file.readText())
+            coVerify(exactly = 0) { legacyMediaBackupFetcher.downloadAndDecrypt(any(), any()) }
+            file.delete()
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `EOFException during decrypt deletes truncated encPart`() = runTest {
+        val plain = ByteArray(1_024) { it.toByte() }
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val truncatedCipher = cipherOut.toByteArray().copyOfRange(0, 12)
+
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } answers { ByteArrayOutputStream() }
+        every { resolver.delete(rowUri, null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(truncatedCipher)))
+
+            val result = runCatching {
+                realManager.downloadFor(
+                    chatId = "c1",
+                    messageId = "truncEnc",
+                    type = MessageType.IMAGE,
+                    mediaUrl = server.url("/media/c1/truncEnc.enc").toString(),
+                    fileName = null,
+                    mimeType = "image/jpeg",
+                    stickerId = null,
+                    encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+                )
+            }
+            assertTrue(result.exceptionOrNull() is EOFException)
+            assertFalse("Truncated encPart must be deleted on decrypt EOFException", realManager.encPartFile("truncEnc").exists())
+        } finally {
+            server.shutdown()
+        }
     }
 }
