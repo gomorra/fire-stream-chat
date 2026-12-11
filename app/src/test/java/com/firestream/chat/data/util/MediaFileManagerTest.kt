@@ -14,7 +14,10 @@ import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import com.firestream.chat.data.backup.LegacyMediaBackupFetcher
 import com.firestream.chat.data.crypto.MediaCrypto
 import com.firestream.chat.data.crypto.MediaEncryptionParams
@@ -26,8 +29,15 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -37,6 +47,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 // Robolectric so ContentValues/MediaStore resolve to real Android stubs.
 // ContentResolver is spied to capture insert/update/delete without a real provider.
@@ -75,6 +89,7 @@ class MediaFileManagerTest {
     fun tearDown() {
         unmockkAll()
         sourceFile.delete()
+        File(realContext.cacheDir, MediaFileManager.DOWNLOADS_FOLDER).deleteRecursively()
     }
 
     // ── old-storage migration ──────────────────────────────────────────────
@@ -456,5 +471,338 @@ class MediaFileManagerTest {
 
         assertEquals("legacyImg1.jpg", file.name)
         assertTrue(capturedBytes.toByteArray().contentEquals(expectedJpeg))
+    }
+
+    // ── Phase 1: Resumable Range downloads, single-pass MediaStore decrypt, stale cancellation ──
+
+    @Test
+    fun `resumable encrypted image appends on 206 Partial Content and streams directly into MediaStore without decPart`() = runTest {
+        val plain = ByteArray(100_000) { (it % 251).toByte() }
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+        val splitAt = cipherBytes.size / 2
+
+        val capturedMediaStoreBytes = ByteArrayOutputStream()
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } returns capturedMediaStoreBytes
+        every { resolver.update(rowUri, any(), null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realClient = OkHttpClient.Builder().build()
+            val realManager = MediaFileManager(
+                context, realClient, DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            // Seed partial ciphertext as if an earlier attempt dropped midway.
+            val encPart = realManager.encPartFile("encResume206")
+            encPart.parentFile!!.mkdirs()
+            encPart.writeBytes(cipherBytes.copyOfRange(0, splitAt))
+
+            val remaining = cipherBytes.copyOfRange(splitAt, cipherBytes.size)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $splitAt-${cipherBytes.size - 1}/${cipherBytes.size}")
+                    .setBody(Buffer().write(remaining))
+            )
+
+            val url = server.url("/media/c1/encResume206.enc").toString()
+            val result = realManager.downloadFor(
+                chatId = "c1",
+                messageId = "encResume206",
+                type = MessageType.IMAGE,
+                mediaUrl = url,
+                fileName = null,
+                mimeType = "image/jpeg",
+                stickerId = null,
+                encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+            )!!
+
+            val req = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("bytes=$splitAt-", req.getHeader("Range"))
+            assertEquals("encResume206.jpg", result.name)
+            assertArrayEquals(plain, capturedMediaStoreBytes.toByteArray())
+            assertFalse("encPart must be deleted on success", encPart.exists())
+            val leftoverDecParts = realContext.cacheDir.listFiles { f -> f.name.startsWith("media_dec_") }
+            assertTrue("No intermediate decPart temp file should be created", leftoverDecParts.isNullOrEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `resumable download truncates and overwrites on 200 OK when server ignores Range`() = runTest {
+        val plain = "full overwrite payload".toByteArray()
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+
+        val capturedBytes = ByteArrayOutputStream()
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } returns capturedBytes
+        every { resolver.update(rowUri, any(), null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val encPart = realManager.encPartFile("enc200")
+            encPart.parentFile!!.mkdirs()
+            encPart.writeBytes(byteArrayOf(1, 2, 3, 4, 5))
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes)))
+
+            realManager.downloadFor(
+                chatId = "c1",
+                messageId = "enc200",
+                type = MessageType.IMAGE,
+                mediaUrl = server.url("/media/c1/enc200.enc").toString(),
+                fileName = null,
+                mimeType = "image/jpeg",
+                stickerId = null,
+                encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+            )
+
+            assertEquals("bytes=5-", server.takeRequest(2, TimeUnit.SECONDS)!!.getHeader("Range"))
+            assertArrayEquals(plain, capturedBytes.toByteArray())
+            assertFalse(encPart.exists())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `resumable download deletes encPart and retries from byte 0 on 416 Range Not Satisfiable`() = runTest {
+        val plain = "recovered after 416".toByteArray()
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+
+        val capturedBytes = ByteArrayOutputStream()
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } returns capturedBytes
+        every { resolver.update(rowUri, any(), null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val encPart = realManager.encPartFile("enc416")
+            encPart.parentFile!!.mkdirs()
+            encPart.writeBytes(ByteArray(cipherBytes.size + 100) { 0x7F })
+
+            server.enqueue(MockResponse().setResponseCode(416))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes)))
+
+            realManager.downloadFor(
+                chatId = "c1",
+                messageId = "enc416",
+                type = MessageType.IMAGE,
+                mediaUrl = server.url("/media/c1/enc416.enc").toString(),
+                fileName = null,
+                mimeType = "image/jpeg",
+                stickerId = null,
+                encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+            )
+
+            val req1 = server.takeRequest(2, TimeUnit.SECONDS)!!
+            val req2 = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertTrue(req1.getHeader("Range")!!.startsWith("bytes="))
+            assertNull("Retry after 416 must start from byte 0 with no Range header", req2.getHeader("Range"))
+            assertArrayEquals(plain, capturedBytes.toByteArray())
+            assertFalse(encPart.exists())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `transient HTTP error preserves encPart while permanent HTTP error deletes encPart`() = runTest {
+        val info = MediaCrypto.encryptStream("hello".toByteArray().inputStream(), ByteArrayOutputStream())
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+            val encPartTransient = realManager.encPartFile("enc503")
+            encPartTransient.parentFile!!.mkdirs()
+            encPartTransient.writeBytes(byteArrayOf(1, 2, 3))
+            server.enqueue(MockResponse().setResponseCode(503))
+
+            val transientResult = runCatching {
+                realManager.downloadFor(
+                    chatId = "c1", messageId = "enc503", type = MessageType.IMAGE,
+                    mediaUrl = server.url("/media/c1/enc503.enc").toString(),
+                    fileName = null, mimeType = "image/jpeg", stickerId = null,
+                    encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+                )
+            }
+            assertTrue(transientResult.exceptionOrNull() is MediaFileManager.HttpStatusException)
+            assertTrue("Transient error must keep encPart for resume", encPartTransient.exists())
+
+            val encPartPerm = realManager.encPartFile("enc404")
+            encPartPerm.writeBytes(byteArrayOf(1, 2, 3))
+            server.enqueue(MockResponse().setResponseCode(404))
+
+            val permResult = runCatching {
+                realManager.downloadFor(
+                    chatId = "c1", messageId = "enc404", type = MessageType.IMAGE,
+                    mediaUrl = server.url("/media/c1/enc404.enc").toString(),
+                    fileName = null, mimeType = "image/jpeg", stickerId = null,
+                    encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+                )
+            }
+            assertTrue((permResult.exceptionOrNull() as? MediaFileManager.HttpStatusException)?.isPermanent == true)
+            assertFalse("Permanent 404 must delete encPart", encPartPerm.exists())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `single-pass MediaStore decrypt deletes pending MediaStore row and encPart on GCM or SHA-256 failure`() = runTest {
+        val plain = ByteArray(80_000) { it.toByte() }
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val validCipher = cipherOut.toByteArray()
+        val tamperedCipher = validCipher.copyOf().also { it[20] = (it[20].toInt() xor 0xFF).toByte() }
+
+        every { resolver.insert(any(), any()) } returns rowUri
+        every { resolver.openOutputStream(rowUri) } answers { ByteArrayOutputStream() }
+        every { resolver.delete(rowUri, null, null) } returns 1
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val realManager = MediaFileManager(
+                context, OkHttpClient(), DocumentFiles(context), stickerDownloads, legacyMediaBackupFetcher,
+            )
+
+            // 1. GCM authentication failure
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tamperedCipher)))
+            val gcmFailure = runCatching {
+                realManager.downloadFor(
+                    chatId = "c1", messageId = "badGcm", type = MessageType.IMAGE,
+                    mediaUrl = server.url("/media/c1/badGcm.enc").toString(),
+                    fileName = null, mimeType = "image/jpeg", stickerId = null,
+                    encryption = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64),
+                )
+            }
+            assertTrue(gcmFailure.exceptionOrNull() is SecurityException)
+            assertFalse(realManager.encPartFile("badGcm").exists())
+
+            // 2. SHA-256 mismatch (valid GCM tags, wrong expected hash)
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(validCipher)))
+            val shaFailure = runCatching {
+                realManager.downloadFor(
+                    chatId = "c1", messageId = "badSha", type = MessageType.IMAGE,
+                    mediaUrl = server.url("/media/c1/badSha.enc").toString(),
+                    fileName = null, mimeType = "image/jpeg", stickerId = null,
+                    encryption = MediaEncryptionParams(
+                        info.keyB64, info.ivB64, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    ),
+                )
+            }
+            assertTrue(shaFailure.exceptionOrNull() is SecurityException)
+            assertFalse(realManager.encPartFile("badSha").exists())
+
+            verify(exactly = 2) { resolver.delete(rowUri, null, null) }
+            verify(exactly = 0) { resolver.update(rowUri, any(), any(), any()) }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `forceRestart cancels a stalled in-flight download after threshold and succeeds on retry`() = runTest {
+        val plain = "fresh bytes after stall".toByteArray()
+        val cipherOut = ByteArrayOutputStream()
+        val info = MediaCrypto.encryptStream(plain.inputStream(), cipherOut)
+        val cipherBytes = cipherOut.toByteArray()
+
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val requestCount = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requestCount.getAndIncrement() == 0) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes))
+                } else {
+                    MockResponse().setResponseCode(200).setBody(Buffer().write(cipherBytes))
+                }
+            }
+        }
+        server.start()
+        val now = AtomicLong(1_000L)
+        try {
+            val realManager = MediaFileManager(
+                context = context,
+                httpClient = OkHttpClient(),
+                documentFiles = DocumentFiles(context),
+                stickerDownloads = stickerDownloads,
+                legacyMediaBackupFetcher = legacyMediaBackupFetcher,
+                clock = now::get,
+                staleDownloadThresholdMs = 10_000L,
+            )
+            val url = server.url("/media/c1/stalledDoc.enc").toString()
+            val enc = MediaEncryptionParams(info.keyB64, info.ivB64, info.sha256B64)
+
+            val firstJob = async(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "stalledDoc", MessageType.DOCUMENT, url, "a.txt", "text/plain", null,
+                    encryption = enc,
+                )
+            }
+            assertTrue("First request never reached server", firstStarted.await(3, TimeUnit.SECONDS))
+
+            // Advance clock past the 10 s stale threshold so manual retry replaces the stalled flight.
+            now.addAndGet(11_000L)
+            val file = withContext(Dispatchers.IO) {
+                realManager.downloadFor(
+                    "c1", "stalledDoc", MessageType.DOCUMENT, url, "a.txt", "text/plain", null,
+                    encryption = enc, forceRestart = true,
+                )
+            }!!
+            releaseFirst.countDown()
+            val firstResult = firstJob.await()!!
+
+            assertEquals("fresh bytes after stall", file.readText())
+            assertEquals(file, firstResult)
+            assertEquals(2, requestCount.get())
+            file.delete()
+        } finally {
+            releaseFirst.countDown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `cleanStaleDownloads deletes partial files older than 24h and keeps recent files`() {
+        val downloadsDir = File(realContext.cacheDir, MediaFileManager.DOWNLOADS_FOLDER).apply { mkdirs() }
+        val now = 100_000_000L
+        val oldFile = File(downloadsDir, "old.enc.part").apply {
+            writeText("stale")
+            setLastModified(now - TimeUnit.HOURS.toMillis(25))
+        }
+        val freshFile = File(downloadsDir, "fresh.enc.part").apply {
+            writeText("active")
+            setLastModified(now - TimeUnit.HOURS.toMillis(1))
+        }
+
+        MediaFileManager.cleanStaleDownloads(realContext.cacheDir, nowMs = now)
+
+        assertFalse(oldFile.exists())
+        assertTrue(freshFile.exists())
     }
 }

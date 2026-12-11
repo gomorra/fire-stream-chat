@@ -23,6 +23,7 @@ import com.firestream.chat.data.util.ImageCompressor
 import com.firestream.chat.data.util.ImageResult
 import com.firestream.chat.data.util.DocumentFiles
 import com.firestream.chat.data.util.MediaFileManager
+import com.firestream.chat.data.util.MediaUploadLimiter
 import com.firestream.chat.data.util.VideoMetadata
 import com.firestream.chat.data.util.VideoResult
 import com.firestream.chat.data.util.VideoTranscoder
@@ -38,8 +39,14 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.unmockkStatic
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,6 +56,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The send pipeline against an in-memory messages table. [rows] stands in for
@@ -136,10 +144,11 @@ class OutboxSenderTest {
         coEvery {
             messageDao.updateSendProgress(
                 any(), any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any(), any(),
             )
         } answers {
             val current = rows.getValue(firstArg())
+            val nextFileSize: Long? = arg(14)
             val row = current.copy(
                 localUri = arg(1),
                 localThumbUri = arg(2),
@@ -155,6 +164,7 @@ class OutboxSenderTest {
                     thumbKey = arg(11),
                     thumbIv = arg(12),
                     thumbSha256 = arg(13),
+                    fileSize = nextFileSize ?: current.record.fileSize,
                 ),
             )
             rows[row.id] = row
@@ -234,11 +244,15 @@ class OutboxSenderTest {
         unmockkStatic(Uri::class)
     }
 
-    private fun newSender(buildEncrypts: Boolean) = OutboxSender(
+    private fun newSender(
+        buildEncrypts: Boolean,
+        uploadLimiter: MediaUploadLimiter = MediaUploadLimiter(),
+    ) = OutboxSender(
         messageDao, chatDao, messageSource, storageSource,
         MessageWriter(messageSource, signalManager, buildEncrypts),
         outboxFiles, imageCompressor, videoTranscoder, mediaFileManager, preferencesDataStore, documentFiles,
         StickerUploads(stickerDao, stickerFiles, stickerObjectSource),
+        uploadLimiter,
     )
 
     private fun stickerUrl(stickerId: String) = "https://storage.example/stickers/$stickerId.webp"
@@ -1207,6 +1221,122 @@ class OutboxSenderTest {
 
         assertEquals(MessageStatus.SENDING, stored("msg1").status)
         coVerify(exactly = 0) { messageDao.acknowledge(any(), any()) }
+    }
+
+    // ── Phase 1: upload limiter, image fileSize, and concurrent original copy ──
+
+    @Test
+    fun `MediaUploadLimiter bounds concurrent Storage uploads to at most 2`() = runTest {
+        val sharedLimiter = MediaUploadLimiter()
+        val limitedSender = newSender(buildEncrypts = false, uploadLimiter = sharedLimiter)
+        val ids = listOf("u1", "u2", "u3", "u4")
+        ids.forEach { id ->
+            store(
+                sending(id, MessageType.IMAGE, localUri = "/media/$id.jpg")
+                    .copy(mediaWidth = 800, mediaHeight = 600)
+            )
+        }
+
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val twoStarted = CompletableDeferred<Unit>()
+        val releaseFirstTwo = CompletableDeferred<Unit>()
+
+        coEvery { storageSource.uploadMedia(any(), any(), any(), any(), any()) } coAnswers {
+            val id = secondArg<String>()
+            val now = active.incrementAndGet()
+            maxActive.accumulateAndGet(now, ::maxOf)
+            if (now == MediaUploadLimiter.MAX_CONCURRENT_MEDIA_UPLOADS) {
+                twoStarted.complete(Unit)
+            }
+            if (id == "u1" || id == "u2") {
+                twoStarted.await()
+                releaseFirstTwo.complete(Unit)
+            } else {
+                releaseFirstTwo.await()
+            }
+            active.decrementAndGet()
+            "https://storage.example/$id"
+        }
+
+        ids.map { id -> async(Dispatchers.IO) { limitedSender.send(id) } }.awaitAll()
+
+        assertEquals(MediaUploadLimiter.MAX_CONCURRENT_MEDIA_UPLOADS, maxActive.get())
+        ids.forEach { id -> assertEquals(MessageStatus.SENT, stored(id).status) }
+    }
+
+    @Test
+    fun `image send persists encoded byte length into fileSize and carries it in encrypted envelope`() = runTest {
+        val compressed = File.createTempFile("img_sz_", ".jpg").apply {
+            writeBytes(ByteArray(12_345) { it.toByte() })
+        }
+        val capturedEnvelope = slot<String>()
+        coEvery { signalManager.encrypt("peer1", capture(capturedEnvelope)) } returns
+            EncryptedMessage("cipher-img", signalType = 3, peerIdentity = "id-1")
+        coEvery { imageCompressor.processImage(any(), any()) } returns
+            ImageResult(compressed, width = 1200, height = 900, mimeType = "image/jpeg")
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgSz", any(), "jpg") } returns File("/media/imgSz.jpg")
+        store(sending("imgSz", MessageType.IMAGE, localUri = "content://picker/sz"), target = SendTarget.Peer("peer1"))
+
+        newSender(buildEncrypts = true).send("imgSz")
+
+        assertEquals(12_345L, stored("imgSz").fileSize)
+        val env = MessageEnvelope.decode(capturedEnvelope.captured)
+        assertEquals(12_345L, env.media?.fileSize)
+    }
+
+    @Test
+    fun `uploadKeepingOriginal overlaps copyToLocal with message write and awaits copy before markSent and outbox delete`() = runTest {
+        every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
+        val compressed = File.createTempFile("img_ko_", ".jpg").apply {
+            writeBytes(ByteArray(4_321) { 0x2A })
+        }
+        val sourceUri = mockk<Uri>(relaxed = true)
+        val encodedUri = mockk<Uri>(relaxed = true)
+        every { Uri.parse("content://picker/orig") } returns sourceUri
+        every { Uri.fromFile(compressed) } returns encodedUri
+        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+            ImageResult(compressed, width = 1000, height = 750, mimeType = "image/jpeg")
+
+        val copyStarted = CompletableDeferred<Unit>()
+        val allowCopyFinish = CompletableDeferred<Unit>()
+        val writeDone = CompletableDeferred<Unit>()
+
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgKo", sourceUri, "jpg") } coAnswers {
+            copyStarted.complete(Unit)
+            allowCopyFinish.await()
+            File("/media/imgKo.jpg")
+        }
+        coEvery { anyPlainWrite() } answers {
+            writes += Write(arg(2), arg(4), arg(7), arg(8), arg(10), ifAbsent = arg(20))
+            writeDone.complete(Unit)
+            arg<String>(2)
+        }
+
+        store(sending("imgKo", MessageType.IMAGE, localUri = "content://picker/orig"))
+
+        val sendJob = async(Dispatchers.IO) { sender.send("imgKo") }
+
+        // Message write MUST complete even while copyToLocal is still blocked!
+        withContext(Dispatchers.IO) {
+            withTimeout(2_000L) {
+                copyStarted.await()
+                writeDone.await()
+            }
+        }
+        // markSent and outboxFiles.delete must NOT have run yet while copyToLocal is blocked.
+        assertEquals(MessageStatus.SENDING, stored("imgKo").status)
+        coVerify(exactly = 0) { outboxFiles.delete("imgKo") }
+
+        allowCopyFinish.complete(Unit)
+        val sent = withContext(Dispatchers.IO) {
+            withTimeout(2_000L) { sendJob.await() }
+        }
+
+        assertEquals(MessageStatus.SENT, sent.status)
+        assertEquals("/media/imgKo.jpg", stored("imgKo").localUri)
+        assertEquals(4_321L, stored("imgKo").fileSize)
+        coVerify(exactly = 1) { outboxFiles.delete("imgKo") }
     }
 }
 

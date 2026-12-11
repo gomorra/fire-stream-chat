@@ -127,8 +127,11 @@ interface MessageRepository {
      * Downloads (and decrypts, when encrypted) [message]'s media — and its
      * encrypted video thumbnail if missing — persisting `localUri` (and
      * `localThumbUri`) in Room so UI surfaces recompose with a readable file.
+     *
+     * When [forceRestart] is true (explicit manual retry), a stalled in-flight
+     * transfer with no recent byte progress is cancelled and restarted.
      */
-    suspend fun downloadMedia(message: Message): Result<String>
+    suspend fun downloadMedia(message: Message, forceRestart: Boolean = false): Result<String>
     // Phase 5.5: broadcast
     suspend fun sendBroadcastMessage(broadcastChatId: String, content: String, recipientIds: List<String>): Result<Message>
     // Lists

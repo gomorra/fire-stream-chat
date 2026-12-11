@@ -3,10 +3,15 @@
 //   one-time pre-key pool replenishment, session setup, and 1:1 encrypt/decrypt.
 //   All public methods execute on Dispatchers.IO.
 // Owns: Per-peer session locks (`sessionLocks`), initial registration lock
-//   (`initMutex`), and pre-key replenishment lock (`preKeyMutex`). Never holds
-//   `sessionLocks` across pre-key replenishment network IO.
+//   (`initMutex`), pre-key replenishment lock (`preKeyMutex`), short-TTL peer
+//   identity cache (`identityKeyCache`), and throttled background remote
+//   pre-key check state (`lastRemotePreKeyCheckByUid`). Never holds
+//   `sessionLocks` across pre-key replenishment network IO, and never blocks
+//   `ensureInitialized()` on remote pre-key counting once local keys are
+//   confirmed published.
 // Collaborators: SignalProtocolStoreImpl (SignalDatabase persistence),
-//   KeySource (Firestore + claimPreKeyBundle Cloud Function), AuthSource.
+//   KeySource (Firestore + claimPreKeyBundle Cloud Function), AuthSource,
+//   AuthRepositoryImpl (calls resetInMemoryState on sign-out).
 // Don't put here: outbox retries or plaintext-vs-ciphertext policy
 //   (MessageWriter / OutboxSender), Room message persistence (MessageRepositoryImpl).
 // endregion
@@ -17,7 +22,11 @@ import android.util.Base64
 import com.firestream.chat.data.remote.source.AuthSource
 import com.firestream.chat.data.remote.source.KeySource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,6 +47,7 @@ import org.signal.libsignal.protocol.state.PreKeyRecord
 import org.signal.libsignal.protocol.state.SignedPreKeyRecord
 import org.signal.libsignal.protocol.util.KeyHelper
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -68,6 +78,10 @@ class SignalManager internal constructor(
     private val preKeyBatchSize: Int,
     private val preKeyLowWatermark: Int,
     private val replenishTimeoutMs: Long = DEFAULT_REPLENISH_TIMEOUT_MS,
+    private val remotePreKeyCheckIntervalMs: Long = REMOTE_PREKEY_CHECK_INTERVAL_MS,
+    private val identityKeyCacheTtlMs: Long = IDENTITY_KEY_CACHE_TTL_MS,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val backgroundScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     @Inject
     constructor(
@@ -80,6 +94,11 @@ class SignalManager internal constructor(
         authSource = authSource,
         preKeyBatchSize = DEFAULT_PREKEY_BATCH_SIZE,
         preKeyLowWatermark = DEFAULT_PREKEY_LOW_WATERMARK,
+    )
+
+    private data class CachedIdentityKey(
+        val identityKey: IdentityKey,
+        val cachedAtMs: Long,
     )
 
     private val initMutex = Mutex()
@@ -96,46 +115,80 @@ class SignalManager internal constructor(
     // allocate colliding IDs or upload duplicate batches.
     private val preKeyMutex = Mutex()
 
+    // Short-TTL peer identity cache to avoid repeated Firestore keyBundles/{peer}
+    // round-trips during active conversations. Invalidated immediately on PREKEY
+    // decrypt, isCurrentIdentity() mismatch, or sign-out/re-registration.
+    private val identityKeyCache = ConcurrentHashMap<String, CachedIdentityKey>()
+
+    // Per-uid timestamp of the last successful remote pre-key count check so
+    // ensureInitialized() never blocks senders/receivers on a 10 s server count.
+    private val lastRemotePreKeyCheckByUid = ConcurrentHashMap<String, Long>()
+    private val stateGeneration = AtomicLong(0L)
+    private val backgroundReplenishLock = Any()
+    @Volatile
+    private var backgroundReplenishJob: Job? = null
+
     private val deviceId = 1
     private val signedPreKeyId = 1
     private val kyberPreKeyId = 1
 
     /**
+     * Clears in-memory identity caches and remote pre-key check cooldowns (e.g.
+     * on sign-out or new local key registration).
+     */
+    fun resetInMemoryState() {
+        stateGeneration.incrementAndGet()
+        identityKeyCache.clear()
+        lastRemotePreKeyCheckByUid.clear()
+        synchronized(backgroundReplenishLock) {
+            backgroundReplenishJob?.cancel()
+            backgroundReplenishJob = null
+        }
+    }
+
+    /**
      * Generates and publishes keys if this device has never been registered, or
      * retries publishing an unconfirmed bundle (including v1→v2 upgrades that
-     * rewrite `/keyBundles/{uid}` without legacy top-level `preKeyId`). Then
-     * checks both local and remote pre-key counts and replenishes best-effort.
+     * rewrite `/keyBundles/{uid}` without legacy top-level `preKeyId`).
+     *
+     * Once local keys are confirmed published, returns immediately and kicks off
+     * any throttled remote pre-key count check (or pending local upload flush)
+     * asynchronously in the background so message sends, chat listeners, and push
+     * decrypts never block on a remote count query.
      */
     suspend fun ensureInitialized(): Unit = withContext(Dispatchers.IO) {
+        var freshlyPublished = false
         initMutex.withLock {
             if (!store.isInitialized()) {
+                resetInMemoryState()
                 generateLocalKeys()
             }
             if (!store.isBundlePublished()) {
                 publishInitialBundle()
+                freshlyPublished = true
             }
         }
-        try {
-            withTimeout(replenishTimeoutMs) {
-                replenishPreKeysIfNeeded(checkRemote = true)
-            }
-        } catch (t: Throwable) {
-            if (t is CancellationException && t !is kotlinx.coroutines.TimeoutCancellationException) throw t
+        if (freshlyPublished) {
+            authSource.currentUserId?.let { lastRemotePreKeyCheckByUid[it] = clock() }
+        } else {
+            scheduleBackgroundReplenish()
         }
     }
 
     /**
      * Encrypts [plaintext] for [recipientId].
      *
-     * Uses a cheap identity-key read on steady-state sends so existing sessions
-     * never consume a peer's one-time pre-keys. Claims a full pre-key bundle only
-     * when establishing a new session (or rebuilding one after re-registration).
+     * Uses a short-TTL cached identity-key read on steady-state sends so existing
+     * sessions never consume a peer's one-time pre-keys or stall on repeated
+     * Firestore gets. Claims a full pre-key bundle only when establishing a new
+     * session (or rebuilding one after re-registration).
      */
     suspend fun encrypt(recipientId: String, plaintext: String): EncryptedMessage =
         withContext(Dispatchers.IO) {
+            val generation = stateGeneration.get()
             // Read the remote identity outside the lock so steady-state sends do
             // not hold the per-peer mutex across normal network IO.
-            val remoteIdentity = keySource.fetchIdentityKey(recipientId)
+            val remoteIdentity = cachedOrFetchIdentityKey(recipientId, generation)
                 ?: error("No key bundle found for $recipientId — they may not have set up encryption")
 
             sessionLock(recipientId).withLock {
@@ -146,9 +199,13 @@ class SignalManager internal constructor(
                 if (storedIdentity != null && storedIdentity != remoteIdentity) {
                     // Stale-bundle race guard: another encrypt may have just rebuilt
                     // the session on a newer identity while our unlocked read held an
-                    // older one. Re-fetch once under the lock before tearing down.
+                    // older one. Re-fetch once live under the lock before tearing down.
                     val freshIdentity = keySource.fetchIdentityKey(recipientId)
-                        ?: error("No key bundle found for $recipientId — they may not have set up encryption")
+                        ?: run {
+                            identityKeyCache.remove(recipientId)
+                            error("No key bundle found for $recipientId — they may not have set up encryption")
+                        }
+                    cacheIdentityKey(recipientId, freshIdentity, generation)
                     effectiveIdentity = freshIdentity
                     if (freshIdentity != storedIdentity) {
                         store.deleteAllSessions(recipientId)
@@ -165,6 +222,7 @@ class SignalManager internal constructor(
                         store.deleteTrustedIdentity(recipientId)
                     }
                     SessionBuilder(store, address).process(bundle)
+                    cacheIdentityKey(recipientId, bundle.identityKey, generation)
                     effectiveIdentity = bundle.identityKey
                 }
 
@@ -180,13 +238,25 @@ class SignalManager internal constructor(
 
     /**
      * Whether [recipientId] still publishes [peerIdentity], the identity a stored
-     * ciphertext was encrypted for. Reads only the identity key so it never
-     * consumes a one-time pre-key.
+     * ciphertext was encrypted for. Always reads live from [keySource] so retry
+     * reuse checks remain authoritative, and invalidates the peer's cache entry
+     * immediately on mismatch.
      */
     suspend fun isCurrentIdentity(recipientId: String, peerIdentity: String): Boolean =
         withContext(Dispatchers.IO) {
-            val identityKey = keySource.fetchIdentityKey(recipientId) ?: return@withContext false
-            encodeIdentity(identityKey) == peerIdentity
+            val generation = stateGeneration.get()
+            val identityKey = keySource.fetchIdentityKey(recipientId)
+            if (identityKey == null) {
+                identityKeyCache.remove(recipientId)
+                return@withContext false
+            }
+            val matches = encodeIdentity(identityKey) == peerIdentity
+            if (matches) {
+                cacheIdentityKey(recipientId, identityKey, generation)
+            } else {
+                identityKeyCache.remove(recipientId)
+            }
+            matches
         }
 
     /**
@@ -195,6 +265,11 @@ class SignalManager internal constructor(
      */
     suspend fun decrypt(senderId: String, message: EncryptedMessage): String =
         withContext(Dispatchers.IO) {
+            if (message.signalType == CiphertextMessage.PREKEY_TYPE) {
+                // A PREKEY message may signal that the peer re-registered with a new
+                // identity key; invalidate any cached identity immediately.
+                identityKeyCache.remove(senderId)
+            }
             val bytes = Base64.decode(message.ciphertext, Base64.NO_WRAP)
 
             val plaintext = sessionLock(senderId).withLock {
@@ -227,18 +302,75 @@ class SignalManager internal constructor(
     private fun encodeIdentity(identityKey: IdentityKey): String =
         Base64.encodeToString(identityKey.serialize(), Base64.NO_WRAP)
 
+    private suspend fun cachedOrFetchIdentityKey(recipientId: String, generation: Long): IdentityKey? {
+        if (identityKeyCacheTtlMs > 0L) {
+            val cached = identityKeyCache[recipientId]
+            if (cached != null && clock() - cached.cachedAtMs < identityKeyCacheTtlMs) {
+                return cached.identityKey
+            }
+        }
+        val fetched = keySource.fetchIdentityKey(recipientId) ?: return null
+        cacheIdentityKey(recipientId, fetched, generation)
+        return fetched
+    }
+
+    private fun cacheIdentityKey(recipientId: String, identityKey: IdentityKey, generation: Long) {
+        if (identityKeyCacheTtlMs > 0L && stateGeneration.get() == generation) {
+            identityKeyCache[recipientId] = CachedIdentityKey(identityKey, clock())
+        }
+    }
+
+    private fun scheduleBackgroundReplenish() {
+        val uid = authSource.currentUserId ?: return
+        val generation = stateGeneration.get()
+        synchronized(backgroundReplenishLock) {
+            if (backgroundReplenishJob?.isActive == true) return
+            backgroundReplenishJob = backgroundScope.launch {
+                try {
+                    val now = clock()
+                    val lastCheck = lastRemotePreKeyCheckByUid[uid]
+                    val shouldCheckRemote = lastCheck == null || now - lastCheck >= remotePreKeyCheckIntervalMs
+                    val needsLocalReplenish = !shouldCheckRemote &&
+                        (store.getUnuploadedPreKeys().isNotEmpty() || store.countPreKeys() < preKeyLowWatermark)
+                    if (!shouldCheckRemote && !needsLocalReplenish) return@launch
+                    withTimeout(replenishTimeoutMs) {
+                        val remoteChecked = replenishPreKeysInternal(checkRemote = shouldCheckRemote)
+                        if (shouldCheckRemote && remoteChecked && stateGeneration.get() == generation) {
+                            lastRemotePreKeyCheckByUid[uid] = clock()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException && t !is kotlinx.coroutines.TimeoutCancellationException) throw t
+                }
+            }
+        }
+    }
+
+    /** Test hook to wait for any background replenish launched by [ensureInitialized]. */
+    internal suspend fun awaitBackgroundReplenish() {
+        backgroundReplenishJob?.join()
+    }
+
     /**
      * Ensures at least [preKeyLowWatermark] one-time pre-keys are available and
      * uploads every locally persisted pre-key whose public half has not yet been
      * acknowledged by [KeySource].
      *
-     * When [checkRemote] is true (startup), also queries the backend pool count
-     * so remote exhaustion (e.g. abandoned claims) cannot strand Firestore at 0
-     * keys while local keys sit unused in `signal.db`.
+     * When [checkRemote] is true, also queries the backend pool count so remote
+     * exhaustion (e.g. abandoned claims) cannot strand Firestore at 0 keys while
+     * local keys sit unused in `signal.db`.
      */
-    internal suspend fun replenishPreKeysIfNeeded(checkRemote: Boolean = false) = preKeyMutex.withLock {
-        if (!store.isInitialized() || !store.isBundlePublished()) return@withLock
-        val uid = authSource.currentUserId ?: return@withLock
+    internal suspend fun replenishPreKeysIfNeeded(checkRemote: Boolean = false) {
+        replenishPreKeysInternal(checkRemote)
+    }
+
+    /**
+     * Runs pre-key replenishment under [preKeyMutex]. Returns `true` when
+     * [checkRemote] was requested and the remote count query returned a value.
+     */
+    private suspend fun replenishPreKeysInternal(checkRemote: Boolean): Boolean = preKeyMutex.withLock {
+        if (!store.isInitialized() || !store.isBundlePublished()) return@withLock false
+        val uid = authSource.currentUserId ?: return@withLock false
         val registrationId = store.getLocalRegistrationId()
 
         val localCount = store.countPreKeys()
@@ -271,6 +403,7 @@ class SignalManager internal constructor(
             keySource.uploadPreKeys(uid, registrationId, pending)
             store.markPreKeysUploaded(pending.map { it.id })
         }
+        remoteCount != null
     }
 
     private fun generateLocalKeys() {
@@ -340,5 +473,7 @@ class SignalManager internal constructor(
         const val DEFAULT_PREKEY_BATCH_SIZE = 50
         const val DEFAULT_PREKEY_LOW_WATERMARK = 20
         const val DEFAULT_REPLENISH_TIMEOUT_MS = 10_000L
+        const val REMOTE_PREKEY_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        const val IDENTITY_KEY_CACHE_TTL_MS = 5L * 60L * 1000L
     }
 }

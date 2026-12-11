@@ -696,7 +696,7 @@ class ChatViewModel @Inject constructor(
     /** On-demand download-and-decrypt for an encrypted media message whose local file is missing. */
     fun downloadMedia(message: Message) {
         viewModelScope.launch(Dispatchers.IO) {
-            messageRepository.downloadMedia(message)
+            messageRepository.downloadMedia(message, forceRestart = true)
         }
     }
 

@@ -236,7 +236,8 @@ interface MessageDao {
             mediaWidth = :mediaWidth, mediaHeight = :mediaHeight, duration = :duration,
             mediaThumbnailUrl = :mediaThumbnailUrl, mediaUrl = :mediaUrl,
             mediaKey = :mediaKey, mediaIv = :mediaIv, mediaSha256 = :mediaSha256,
-            thumbKey = :thumbKey, thumbIv = :thumbIv, thumbSha256 = :thumbSha256
+            thumbKey = :thumbKey, thumbIv = :thumbIv, thumbSha256 = :thumbSha256,
+            fileSize = COALESCE(:fileSize, fileSize)
         WHERE id = :messageId
         """
     )
@@ -255,6 +256,7 @@ interface MessageDao {
         thumbKey: String? = null,
         thumbIv: String? = null,
         thumbSha256: String? = null,
+        fileSize: Long? = null,
     )
 
     @Query("UPDATE messages SET isPinned = :pinned WHERE id = :messageId")
@@ -342,19 +344,19 @@ interface MessageDao {
     @Query("UPDATE messages SET localThumbUri = :localThumbUri WHERE id = :messageId")
     suspend fun updateLocalThumbUri(messageId: String, localThumbUri: String?)
 
-    @Query("SELECT * FROM messages WHERE $OWED_LOCAL_MEDIA")
+    @Query("SELECT * FROM messages WHERE $OWED_LOCAL_MEDIA ORDER BY timestamp DESC")
     suspend fun getMessagesWithoutLocalMedia(): List<MessageEntity>
 
     @Query("SELECT * FROM messages WHERE type IN ($LOCAL_MEDIA_TYPES) OR (type = 'VOICE' AND mediaKey IS NOT NULL)")
     suspend fun getAllMediaMessages(): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE chatId = :chatId AND $OWED_LOCAL_MEDIA")
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND $OWED_LOCAL_MEDIA ORDER BY timestamp DESC")
     suspend fun getMessagesWithoutLocalMediaForChat(chatId: String): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE $OWED_LOCAL_THUMB")
+    @Query("SELECT * FROM messages WHERE $OWED_LOCAL_THUMB ORDER BY timestamp DESC")
     suspend fun getMessagesWithoutLocalThumb(): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE chatId = :chatId AND $OWED_LOCAL_THUMB")
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND $OWED_LOCAL_THUMB ORDER BY timestamp DESC")
     suspend fun getMessagesWithoutLocalThumbForChat(chatId: String): List<MessageEntity>
 
     // Encrypted cloud backup queries

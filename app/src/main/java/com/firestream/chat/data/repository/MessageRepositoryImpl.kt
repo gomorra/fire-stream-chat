@@ -155,6 +155,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -192,6 +193,10 @@ private const val BLOCK_CACHE_TTL_MS = 30_000L
 // Receipt writes for a chat's unread backlog go out concurrently; the cap keeps
 // a large backlog from opening an unbounded number of connections at once.
 private const val RECEIPT_WRITE_CONCURRENCY = 8
+
+// Bounded concurrency for per-chat pending media scans so one slow older video
+// cannot head-of-line block a newly arrived photo.
+private const val PENDING_MEDIA_DOWNLOAD_CONCURRENCY = 2
 
 // A push reconcile's read of its message: how many times a *thrown* read is
 // tried and how long between tries. Three tries over four seconds sit well
@@ -484,6 +489,12 @@ class MessageRepositoryImpl @Inject constructor(
         }
     }
 
+    private enum class AutoDownloadMode {
+        NONE,
+        IN_PROCESS,
+        WORK_MANAGER,
+    }
+
     /**
      * Reconciles one backend snapshot row into Room: soft-deletes, reaction and
      * status updates, the optimistic-echo guard for our own sends, and
@@ -500,7 +511,7 @@ class MessageRepositoryImpl @Inject constructor(
         raw: RawMessage,
         currentUid: String,
         chatId: String,
-        autoDownload: Boolean = true,
+        autoDownloadMode: AutoDownloadMode = AutoDownloadMode.IN_PROCESS,
         syncLists: Boolean = true,
     ): Message? = receiveLocks.withLock(raw.id) {
         val existing = messageDao.getMessageById(raw.id)
@@ -672,16 +683,27 @@ class MessageRepositoryImpl @Inject constructor(
             // not the backend's to overwrite, and the partial entity cannot.
             writeRecord(MessageRecord.fromDomain(message), existing)
 
-            // Auto-download media for incoming messages (listener and push paths only).
-            if (autoDownload && message.mediaUrl != null && existing?.localUri == null &&
+            // Auto-download media for incoming messages: foreground chat listener runs
+            // in-process on downloadScope; background push routes through WorkManager so
+            // Android 12+ process freezing cannot leave dead sockets in inFlightDownloads.
+            val needsMediaDownload = message.mediaUrl != null &&
+                !KlipyUrls.isMedia(message.mediaUrl) &&
+                existing?.localUri == null &&
                 (message.type in AUTO_DOWNLOAD_TYPES || (message.type == MessageType.VOICE && message.isEncryptedMedia))
-            ) {
-                tryAutoDownload(message)
-            }
-            if (autoDownload && message.thumbKey != null &&
-                message.mediaThumbnailUrl != null && existing?.localThumbUri == null
-            ) {
-                tryAutoDownloadThumbnail(message)
+            val needsThumbDownload = message.thumbKey != null &&
+                message.mediaThumbnailUrl != null &&
+                existing?.localThumbUri == null
+            when (autoDownloadMode) {
+                AutoDownloadMode.NONE -> Unit
+                AutoDownloadMode.IN_PROCESS -> {
+                    if (needsMediaDownload) tryAutoDownload(message)
+                    if (needsThumbDownload) tryAutoDownloadThumbnail(message)
+                }
+                AutoDownloadMode.WORK_MANAGER -> {
+                    if (needsMediaDownload || needsThumbDownload) {
+                        enqueuePushDownloadLater()
+                    }
+                }
             }
 
             // Sync shared/unshared list to Room so ListsScreen updates immediately.
@@ -1677,7 +1699,7 @@ class MessageRepositoryImpl @Inject constructor(
                 raw = raw,
                 currentUid = currentUid,
                 chatId = chatId,
-                autoDownload = false,
+                autoDownloadMode = AutoDownloadMode.NONE,
                 syncLists = false,
             )
         }
@@ -1705,7 +1727,12 @@ class MessageRepositoryImpl @Inject constructor(
             ) {
                 signalManager.ensureInitialized()
             }
-            val message = reconcileRawMessage(raw, currentUid, chatId)
+            val message = reconcileRawMessage(
+                raw = raw,
+                currentUid = currentUid,
+                chatId = chatId,
+                autoDownloadMode = AutoDownloadMode.WORK_MANAGER,
+            )
             if (message != null) PushReconcileResult.Reconciled(message) else PushReconcileResult.Unavailable
         } catch (t: Throwable) {
             t.rethrowIfCancellation()
@@ -1848,7 +1875,7 @@ class MessageRepositoryImpl @Inject constructor(
         file.absolutePath
     }
 
-    override suspend fun downloadMedia(message: Message): Result<String> = resultOf {
+    override suspend fun downloadMedia(message: Message, forceRestart: Boolean): Result<String> = resultOf {
         val thumbEnc = runCatching { message.thumbEncryption() }.getOrNull()
         if (thumbEnc != null && message.mediaThumbnailUrl != null && message.localThumbUri == null) {
             runCatching {
@@ -1856,6 +1883,7 @@ class MessageRepositoryImpl @Inject constructor(
                     message.id,
                     message.mediaThumbnailUrl,
                     thumbEnc,
+                    forceRestart = forceRestart,
                 )
                 messageDao.updateLocalThumbUri(message.id, thumbFile.absolutePath)
             }
@@ -1865,7 +1893,7 @@ class MessageRepositoryImpl @Inject constructor(
             ?.let(::File)
             ?.takeIf { it.isFile && it.canRead() }
         if (existingReadable != null) return@resultOf existingReadable.absolutePath
-        val file = mediaFileManager.downloadForMessage(message)
+        val file = mediaFileManager.downloadForMessage(message, forceRestart = forceRestart)
             ?: throw IllegalStateException("Message ${message.id} has no downloadable media")
         messageDao.updateLocalUri(message.id, file.absolutePath)
         file.absolutePath
@@ -1906,37 +1934,55 @@ class MessageRepositoryImpl @Inject constructor(
     private suspend fun savePendingMediaForChat(chatId: String, heldBackBy: AutoDownloadOption? = null) {
         val (pending, left) = messageDao.getMessagesWithoutLocalMediaForChat(chatId)
             .partition { heldBackBy == null || parseMessageType(it.type) !in PREFERENCE_GATED_TYPES }
-        var failed = false
-        for (entity in pending) {
-            try {
-                val url = entity.mediaUrl ?: continue
-                // null: a sticker that was refused. It keeps rendering from its url.
-                val file = mediaFileManager.downloadFor(
-                    chatId, entity.id, parseMessageType(entity.type), url, entity.fileName, entity.mimeType, entity.stickerId,
-                    encryption = entity.mediaEncryption(),
-                ) ?: continue
-                messageDao.updateLocalUri(entity.id, file.absolutePath)
-            } catch (e: Exception) {
-                e.rethrowIfCancellation()
-                Log.w(TAG, "savePendingMediaForChat: download failed for msg=${entity.id} chat=$chatId", e)
-                failed = true
+        val semaphore = Semaphore(PENDING_MEDIA_DOWNLOAD_CONCURRENCY)
+        val failed = AtomicBoolean(false)
+        if (pending.isNotEmpty()) {
+            coroutineScope {
+                pending.map { entity ->
+                    async {
+                        semaphore.withPermit {
+                            try {
+                                val url = entity.mediaUrl ?: return@withPermit
+                                // null: a sticker that was refused. It keeps rendering from its url.
+                                val file = mediaFileManager.downloadFor(
+                                    chatId, entity.id, parseMessageType(entity.type), url, entity.fileName, entity.mimeType, entity.stickerId,
+                                    encryption = entity.mediaEncryption(),
+                                ) ?: return@withPermit
+                                messageDao.updateLocalUri(entity.id, file.absolutePath)
+                            } catch (e: Exception) {
+                                e.rethrowIfCancellation()
+                                Log.w(TAG, "savePendingMediaForChat: download failed for msg=${entity.id} chat=$chatId", e)
+                                failed.set(true)
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }
         // Encrypted video thumbnails are tiny JPEGs needed to render video bubbles
         // even when auto-download holds the full video back.
-        for (entity in messageDao.getMessagesWithoutLocalThumbForChat(chatId)) {
-            val thumbUrl = entity.mediaThumbnailUrl ?: continue
-            val thumbEnc = entity.thumbEncryption() ?: continue
-            try {
-                val thumbFile = mediaFileManager.downloadEncryptedThumbnail(entity.id, thumbUrl, thumbEnc)
-                messageDao.updateLocalThumbUri(entity.id, thumbFile.absolutePath)
-            } catch (e: Exception) {
-                e.rethrowIfCancellation()
-                Log.w(TAG, "savePendingMediaForChat: thumb download failed for msg=${entity.id} chat=$chatId", e)
-                failed = true
+        val missingThumbs = messageDao.getMessagesWithoutLocalThumbForChat(chatId)
+        if (missingThumbs.isNotEmpty()) {
+            coroutineScope {
+                missingThumbs.map { entity ->
+                    async {
+                        semaphore.withPermit {
+                            val thumbUrl = entity.mediaThumbnailUrl ?: return@withPermit
+                            val thumbEnc = entity.thumbEncryption() ?: return@withPermit
+                            try {
+                                val thumbFile = mediaFileManager.downloadEncryptedThumbnail(entity.id, thumbUrl, thumbEnc)
+                                messageDao.updateLocalThumbUri(entity.id, thumbFile.absolutePath)
+                            } catch (e: Exception) {
+                                e.rethrowIfCancellation()
+                                Log.w(TAG, "savePendingMediaForChat: thumb download failed for msg=${entity.id} chat=$chatId", e)
+                                failed.set(true)
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }
-        if (failed || (heldBackBy == AutoDownloadOption.WIFI_ONLY && left.isNotEmpty())) retryDownloadsLater()
+        if (failed.get() || (heldBackBy == AutoDownloadOption.WIFI_ONLY && left.isNotEmpty())) retryDownloadsLater()
     }
 
     private fun tryAutoDownload(message: Message) {
@@ -2008,6 +2054,15 @@ class MessageRepositoryImpl @Inject constructor(
         } catch (e: Exception) {
             e.rethrowIfCancellation()
             Log.w(TAG, "retryDownloadsLater: could not queue the retry", e)
+        }
+    }
+
+    private suspend fun enqueuePushDownloadLater() {
+        try {
+            mediaBackfillScheduler.enqueuePushDownload()
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            Log.w(TAG, "enqueuePushDownloadLater: could not queue push download", e)
         }
     }
 

@@ -20,14 +20,15 @@
 // Collaborators: OutboxWorker (only caller — one run per attempt, online by
 //   constraint), MessageWriter, MessageDao, ChatDao, MessageSource, StorageSource,
 //   OutboxFiles, ImageCompressor, VideoTranscoder, MediaFileManager,
+//   MediaUploadLimiter (process-wide upload concurrency cap),
 //   PreferencesDataStore, DocumentFiles, StickerUploads (the lock per sticker
 //   and the write of `stickers.remoteUrl`, shared with the pack backup).
 // Don't put here: validation, the optimistic insert, staging the input, the
 //   block check and FAILED marking — they stay in MessageRepositoryImpl and
 //   OutboxWorker, where a definite block and an unanswerable block check part
 //   ways (docs/plans/offline-outbox.md §2.5). The encrypt-or-plaintext
-//   decision — MessageWriter. No semaphore of its own either —
-//   "MediaProcessingLimiter owns the concurrency bound" (docs/PATTERNS.md).
+//   decision — MessageWriter. No local Semaphore of its own — processing uses
+//   MediaProcessingLimiter and uploads use MediaUploadLimiter.
 // endregion
 
 package com.firestream.chat.data.outbox
@@ -48,13 +49,17 @@ import com.firestream.chat.data.util.DocumentFiles
 import com.firestream.chat.data.util.ImageCompressor
 import com.firestream.chat.data.util.KeyedMutex
 import com.firestream.chat.data.util.MediaFileManager
+import com.firestream.chat.data.util.MediaUploadLimiter
 import com.firestream.chat.data.util.VideoTranscoder
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
 import com.firestream.chat.domain.util.FileKind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,6 +86,12 @@ private enum class LocalFormat(val extension: String, val mimeType: String) {
 
 /** An encoder's output in cacheDir, with the dimensions (and duration) the row needs from it. */
 private class Encoded(val file: File, val width: Int, val height: Int, val durationSec: Int?)
+
+/** Output of [OutboxSender.prepareMedia]: the ready row plus an optional staged original to copy concurrently with send. */
+private data class PreparedMedia(
+    val row: Message,
+    val pendingOriginalCopy: Uri? = null,
+)
 
 /**
  * Sends an own message row the repository has inserted, or flipped back to
@@ -119,6 +130,7 @@ class OutboxSender @Inject constructor(
     private val preferencesDataStore: PreferencesDataStore,
     private val documentFiles: DocumentFiles,
     private val stickerUploads: StickerUploads,
+    private val uploadLimiter: MediaUploadLimiter,
 ) {
 
     private val _uploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
@@ -167,58 +179,103 @@ class OutboxSender @Inject constructor(
 
         val encryptMedia = messageWriter.willEncrypt(target)
 
-        val row = when (stored.type) {
+        val prepared = when (stored.type) {
             MessageType.IMAGE, MessageType.VIDEO -> prepareMedia(stored, encryptMedia)
-            MessageType.DOCUMENT -> keepDocument(prepareMedia(withAudioDuration(stored), encryptMedia))
+            MessageType.DOCUMENT -> PreparedMedia(keepDocument(prepareMedia(withAudioDuration(stored), encryptMedia).row))
             // The document route: the bytes go out as they are, and the sender keeps the copy.
-            MessageType.GIF -> keepDocument(prepareMedia(withImageBounds(stored), encryptMedia))
-            MessageType.STICKER -> withStickerUrl(stored)
+            MessageType.GIF -> PreparedMedia(keepDocument(prepareMedia(withImageBounds(stored), encryptMedia).row))
+            MessageType.STICKER -> PreparedMedia(withStickerUrl(stored))
             MessageType.VOICE -> {
                 val uploaded = uploadIfNeeded(stored, VOICE_MIME_TYPE, encryptMedia)
-                if (encryptMedia) keepDocument(uploaded) else uploaded
+                PreparedMedia(if (encryptMedia) keepDocument(uploaded) else uploaded)
             }
-            else -> stored
+            else -> PreparedMedia(stored)
         }
 
-        val encrypted = reusableCiphertext(entity, target) ?: encodeOnce(row, target)
+        val pendingCopy = prepared.pendingOriginalCopy
+        if (pendingCopy == null) {
+            val row = prepared.row
+            val encrypted = reusableCiphertext(entity, target) ?: encodeOnce(row, target)
+            return@withLock commitWrite(row, encrypted, isReattempt)
+        }
 
-        // The commit phase runs to its end once started. A manual retry REPLACEs
-        // this work and WorkManager cancels it, but a Firestore transaction the
-        // SDK has begun keeps running with nobody awaiting it — outside the
-        // tombstone's flush, so a message deleted meanwhile could land after its
-        // tombstone had found nothing. Bounded by the ack timeout in the source.
+        // "Keep Original Images" fast path: overlap copying the full original into
+        // MediaStore concurrently with Signal encryption + the Firestore message
+        // write so the recipient receives the message without waiting on local
+        // disk I/O, while still awaiting the copy before markSent() and deleting
+        // the staged outbox input so crash-atomicity is preserved.
+        supervisorScope {
+            val row = prepared.row
+            val copyDeferred = async(Dispatchers.IO) {
+                mediaFileManager.copyToLocal(row.chatId, row.id, pendingCopy, LocalFormat.JPEG.extension)
+            }
+            val encrypted = try {
+                reusableCiphertext(entity, target) ?: encodeOnce(row, target)
+            } catch (t: Throwable) {
+                copyDeferred.cancel()
+                throw t
+            }
+            withContext(NonCancellable) {
+                val remoteId = try {
+                    messageWriter.write(row, encrypted, ifAbsent = isReattempt)
+                } catch (t: Throwable) {
+                    // If the concurrent original copy completed cleanly, persist the
+                    // completed upload + durable localUri so the retry skips re-uploading.
+                    val copied = runCatching { copyDeferred.await() }.getOrNull()
+                    if (copied != null) {
+                        runCatching { persist(row.copy(localUri = copied.absolutePath)) }
+                    }
+                    throw t
+                }
+                val localFile = copyDeferred.await()
+                val rowWithLocal = persist(row.copy(localUri = localFile.absolutePath))
+                finalizeSent(rowWithLocal, remoteId)
+            }
+        }
+    }
+
+    /**
+     * The commit phase runs to its end once started. A manual retry REPLACEs
+     * this work and WorkManager cancels it, but a Firestore transaction the
+     * SDK has begun keeps running with nobody awaiting it — outside the
+     * tombstone's flush, so a message deleted meanwhile could land after its
+     * tombstone had found nothing. Bounded by the ack timeout in the source.
+     */
+    private suspend fun commitWrite(row: Message, encrypted: EncryptedMessage?, isReattempt: Boolean): Message =
         withContext(NonCancellable) {
             val remoteId = messageWriter.write(row, encrypted, ifAbsent = isReattempt)
+            finalizeSent(row, remoteId)
+        }
 
-            val sent = row.copy(
-                id = remoteId,
-                status = MessageStatus.SENT,
-                // Kept only when it is a file the app keeps — the media dir copy an
-                // image or video was encoded into, a document moved into the documents
-                // dir (keepDocument). A staged input (a voice note) is deleted below;
-                // a picked URI would not outlive the process anyway.
-                localUri = row.localUri?.takeIf { outboxFiles.isDurable(it) },
-            )
-            // One transaction: the row as written, and out of the outbox — the stored
-            // ciphertext and the attempt count end with the send. Declined for a row
-            // deleted while this ran: the delete re-queued it, and the tombstone
-            // finds the document this write just created.
-            if (!messageDao.markSent(row.id, MessageRecord.fromDomain(sent), sent.localUri)) {
-                return@withContext sent
-            }
-            outboxFiles.delete(row.id)
+    private suspend fun finalizeSent(row: Message, remoteId: String): Message {
+        val sent = row.copy(
+            id = remoteId,
+            status = MessageStatus.SENT,
+            // Kept only when it is a file the app keeps — the media dir copy an
+            // image or video was encoded into, a document moved into the documents
+            // dir (keepDocument). A staged input (a voice note) is deleted below;
+            // a picked URI would not outlive the process anyway.
+            localUri = row.localUri?.takeIf { outboxFiles.isDurable(it) },
+        )
+        // One transaction: the row as written, and out of the outbox — the stored
+        // ciphertext and the attempt count end with the send. Declined for a row
+        // deleted while this ran: the delete re-queued it, and the tombstone
+        // finds the document this write just created.
+        if (!messageDao.markSent(row.id, MessageRecord.fromDomain(sent), sent.localUri)) {
+            return sent
+        }
+        outboxFiles.delete(row.id)
 
-            // Newer-only, so a first attempt and a re-attempt update it alike: a send
-            // finishing after a later one leaves that one's preview, and a backend-
-            // swapped id (same timestamp) takes over the preview of its own row.
-            val preview = messageSource.lastContentFor(row.type, row.content)
-            chatDao.updateLastMessage(row.chatId, remoteId, preview, row.timestamp)
+        // Newer-only, so a first attempt and a re-attempt update it alike: a send
+        // finishing after a later one leaves that one's preview, and a backend-
+        // swapped id (same timestamp) takes over the preview of its own row.
+        val preview = messageSource.lastContentFor(row.type, row.content)
+        chatDao.updateLastMessage(row.chatId, remoteId, preview, row.timestamp)
 
-            if (remoteId != row.id && row.type in LOCAL_FILE_TYPES) {
-                sent.copy(localUri = renameLocalFile(sent, remoteId))
-            } else {
-                sent
-            }
+        return if (remoteId != row.id && row.type in LOCAL_FILE_TYPES) {
+            sent.copy(localUri = renameLocalFile(sent, remoteId))
+        } else {
+            sent
         }
     }
 
@@ -270,13 +327,13 @@ class OutboxSender @Inject constructor(
         return stored.takeIf { messageWriter.isReusable(peer, it) }
     }
 
-    private suspend fun prepareMedia(stored: Message, encryptMedia: Boolean): Message {
+    private suspend fun prepareMedia(stored: Message, encryptMedia: Boolean): PreparedMedia {
         // Already uploaded — a resumed row past its upload, or a forward, whose
         // media is the source message's — ONLY when its encryption state matches
         // the current mode (so toggling E2EE between retries never pairs a
         // plaintext write with an `.enc` URL or vice versa).
         val mediaMatchesMode = stored.mediaUrl != null && (stored.mediaKey != null) == encryptMedia
-        if (mediaMatchesMode) return stored
+        if (mediaMatchesMode) return PreparedMedia(stored)
         var row = if (stored.mediaUrl != null) {
             stored.copy(mediaUrl = null, mediaKey = null, mediaIv = null, mediaSha256 = null)
         } else {
@@ -304,7 +361,9 @@ class OutboxSender @Inject constructor(
                         Uri.fromFile(thumbFile),
                     )
                     val thumbnailUrl = try {
-                        storageSource.uploadEncryptedMedia(row.chatId, thumbStorageId(row.id), encThumb)
+                        uploadLimiter.withPermit {
+                            storageSource.uploadEncryptedMedia(row.chatId, thumbStorageId(row.id), encThumb)
+                        }
                     } finally {
                         encThumb.delete()
                     }
@@ -318,9 +377,11 @@ class OutboxSender @Inject constructor(
                         )
                     )
                 } else {
-                    val thumbnailUrl = storageSource.uploadMedia(
-                        row.chatId, thumbStorageId(row.id), Uri.fromFile(thumbFile), LocalFormat.JPEG.mimeType
-                    )
+                    val thumbnailUrl = uploadLimiter.withPermit {
+                        storageSource.uploadMedia(
+                            row.chatId, thumbStorageId(row.id), Uri.fromFile(thumbFile), LocalFormat.JPEG.mimeType
+                        )
+                    }
                     persist(
                         row.copy(
                             mediaThumbnailUrl = thumbnailUrl,
@@ -341,7 +402,7 @@ class OutboxSender @Inject constructor(
             // that was a column, under the type its staged copy's extension carries.
             row.mimeType ?: row.localUri?.let(outboxFiles::mimeTypeOf) ?: FALLBACK_MIME_TYPE
         }
-        return uploadIfNeeded(row, uploadMimeType, encryptMedia)
+        return PreparedMedia(uploadIfNeeded(row, uploadMimeType, encryptMedia))
     }
 
     /**
@@ -416,6 +477,12 @@ class OutboxSender @Inject constructor(
             val result = videoTranscoder.transcode(source, targetHeight, metadata)
             Encoded(result.file, result.width, result.height, result.durationSec)
         }
+        // Capture the encoded image byte length before deleting the temp output.
+        val encodedFileSize = if (row.type == MessageType.IMAGE) {
+            encoded.file.length().takeIf { it > 0L } ?: row.fileSize
+        } else {
+            row.fileSize
+        }
         // The encoder output lives in cacheDir; the upload reads the local copy.
         val localFile = try {
             mediaFileManager.copyToLocal(
@@ -429,6 +496,7 @@ class OutboxSender @Inject constructor(
             mediaWidth = encoded.width,
             mediaHeight = encoded.height,
             duration = encoded.durationSec,
+            fileSize = encodedFileSize,
         )
     }
 
@@ -437,19 +505,15 @@ class OutboxSender @Inject constructor(
      * HD setting, the media dir — what this user's own bubble shows and what the
      * SENT row keeps — the untouched input.
      *
-     * One step, persisted only once the upload is through, rather than the plain
-     * pipeline's encode-then-upload with a resume point between. A persisted
-     * half — the original as the local file, no dimensions yet — would look to
-     * the plain pipeline like an input still to encode, and since `copyToLocal`
-     * never overwrites, a re-attempt under a toggled-off preference would upload
-     * the original. Persisting nothing means a re-attempt starts over; the
-     * encode is deterministic and the upload idempotent by storage id. (The copy
-     * itself lands before the persist, so the same mix-up needs the process to
-     * die in that gap *and* the preference to flip before the retry.)
+     * Returns [PreparedMedia.pendingOriginalCopy] so [send] runs `copyToLocal`
+     * concurrently with encryption + message write and persists the completed
+     * row only once both upload and copy have landed. If upload fails, nothing
+     * is persisted so a retry starts cleanly.
      */
-    private suspend fun uploadKeepingOriginal(row: Message, encryptMedia: Boolean): Message {
+    private suspend fun uploadKeepingOriginal(row: Message, encryptMedia: Boolean): PreparedMedia {
         val source = localUriOf(row)
         val encoded = imageCompressor.processImage(source, row.isHd)
+        val encodedFileSize = encoded.file.length().takeIf { it > 0L }
         val (mediaUrl, cipher) = try {
             upload(row, Uri.fromFile(encoded.file), LocalFormat.JPEG.mimeType, encryptMedia)
         } finally {
@@ -458,30 +522,34 @@ class OutboxSender @Inject constructor(
         // The input as it is, whatever it is: the media dir names every image
         // `.jpg`, and every decoder here sniffs the bytes, so a PNG or HEIC pick
         // still renders — only its name says jpg.
-        val localFile = mediaFileManager.copyToLocal(row.chatId, row.id, source, LocalFormat.JPEG.extension)
-        return persist(
-            row.copy(
-                localUri = localFile.absolutePath,
-                mediaWidth = encoded.width,
-                mediaHeight = encoded.height,
-                mediaUrl = mediaUrl,
-                mediaKey = cipher?.keyB64,
-                mediaIv = cipher?.ivB64,
-                mediaSha256 = cipher?.sha256B64,
-            )
+        val uploaded = row.copy(
+            mediaWidth = encoded.width,
+            mediaHeight = encoded.height,
+            fileSize = encodedFileSize ?: cipher?.ciphertextSize?.takeIf { it > 0L } ?: row.fileSize,
+            mediaUrl = mediaUrl,
+            mediaKey = cipher?.keyB64,
+            mediaIv = cipher?.ivB64,
+            mediaSha256 = cipher?.sha256B64,
         )
+        return PreparedMedia(row = uploaded, pendingOriginalCopy = source)
     }
 
     /** Uploads the row's local file unless an earlier attempt already uploaded in the matching encryption mode. */
     private suspend fun uploadIfNeeded(row: Message, mimeType: String, encryptMedia: Boolean): Message {
         if (row.mediaUrl != null && (row.mediaKey != null) == encryptMedia) return row
         val (mediaUrl, cipher) = upload(row, localUriOf(row), mimeType, encryptMedia)
+        val imageSize = if (row.type == MessageType.IMAGE && row.fileSize == null) {
+            cipher?.ciphertextSize?.takeIf { it > 0L }
+        } else {
+            row.fileSize
+        }
         return persist(
             row.copy(
                 mediaUrl = mediaUrl,
                 mediaKey = cipher?.keyB64,
                 mediaIv = cipher?.ivB64,
                 mediaSha256 = cipher?.sha256B64,
+                fileSize = imageSize,
             )
         )
     }
@@ -501,12 +569,16 @@ class OutboxSender @Inject constructor(
             if (encryptMedia) {
                 val (encFile, cipherInfo) = outboxFiles.encryptToTempFile(row.id, uri)
                 try {
-                    storageSource.uploadEncryptedMedia(row.chatId, row.id, encFile, onProgress) to cipherInfo
+                    uploadLimiter.withPermit {
+                        storageSource.uploadEncryptedMedia(row.chatId, row.id, encFile, onProgress)
+                    } to cipherInfo
                 } finally {
                     encFile.delete()
                 }
             } else {
-                storageSource.uploadMedia(row.chatId, row.id, uri, mimeType, onProgress) to null
+                uploadLimiter.withPermit {
+                    storageSource.uploadMedia(row.chatId, row.id, uri, mimeType, onProgress)
+                } to null
             }
         } finally {
             _uploadProgress.update { it - row.id }
@@ -530,6 +602,7 @@ class OutboxSender @Inject constructor(
             thumbKey = row.thumbKey,
             thumbIv = row.thumbIv,
             thumbSha256 = row.thumbSha256,
+            fileSize = row.fileSize,
         )
         return row
     }

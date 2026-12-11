@@ -20,6 +20,7 @@ import com.firestream.chat.data.reminder.ReminderNotificationChannel
 import com.firestream.chat.data.timer.TimerNotificationChannel
 import com.firestream.chat.data.util.CurrentActivityHolder
 import com.firestream.chat.data.util.ImageEditRasterizer
+import com.firestream.chat.data.util.MediaFileManager
 import com.firestream.chat.data.util.ProfileImageManager
 import com.firestream.chat.data.worker.BackupScheduler
 import com.firestream.chat.data.worker.MediaBackfillWorker
@@ -139,6 +140,7 @@ class FireStreamApp : Application(), Configuration.Provider, ImageLoaderFactory 
         ReminderNotificationChannel.ensureCreated(this)
         Executors.newSingleThreadExecutor().execute {
             cleanOldSharedMedia()
+            MediaFileManager.cleanStaleDownloads(cacheDir)
             // The image editor's rasterized steps. Undo can no longer free the
             // file it steps off (redo has to be able to walk forward again), so
             // an unswept edit cache grows per edit *step* and never shrinks;

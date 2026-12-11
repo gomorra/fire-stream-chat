@@ -25,15 +25,18 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.signal.libsignal.protocol.message.CiphertextMessage
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A push notification names one message; [MessageRepositoryImpl.reconcileFromPush]
@@ -79,49 +82,61 @@ class MessageRepositoryPushReconcileTest {
     }
 
     @Test
-    fun `a pushed photo is written to Room and downloaded without the chat being open`() = runTest {
+    fun `a pushed photo is written to Room and routes its download via MediaBackfillScheduler instead of in-process`() = runTest {
         coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1")
-        val saved = File("/storage/emulated/0/Pictures/FireStream Images/m1.jpg")
-        coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) } returns saved
 
         repository.reconcileFromPush(CHAT, "m1")
 
         coVerify(exactly = 1) { messageDao.upsertRecord(match { it.id == "m1" && it.mediaUrl == photoUrl("m1") }) }
-        coVerify(timeout = 2_000) { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) }
-        coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", saved.absolutePath) }
+        coVerify(exactly = 1) { mediaBackfillScheduler.enqueuePushDownload() }
+        coVerify(exactly = 0) { mediaFileManager.downloadFor(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
-    fun `a pushed sticker is written with what it points at, and downloaded by its sticker id`() = runTest {
+    fun `a pushed sticker is written with what it points at and routes download via MediaBackfillScheduler`() = runTest {
         val stickerId = "e".repeat(64)
         val sticker = photo("m1").copy(type = MessageType.STICKER.name, content = "😺", stickerId = stickerId, stickerPackId = "pack1")
         coEvery { messageSource.fetchMessage(CHAT, "m1") } returns sticker
-        val saved = File("/data/files/stickers/$stickerId.webp")
-        coEvery {
-            mediaFileManager.downloadFor(CHAT, "m1", MessageType.STICKER, photoUrl("m1"), any(), any(), stickerId)
-        } returns saved
 
         repository.reconcileFromPush(CHAT, "m1")
 
         coVerify(exactly = 1) {
             messageDao.upsertRecord(match { it.type == "STICKER" && it.stickerId == stickerId && it.stickerPackId == "pack1" })
         }
-        coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", saved.absolutePath) }
+        coVerify(exactly = 1) { mediaBackfillScheduler.enqueuePushDownload() }
+        coVerify(exactly = 0) { mediaFileManager.downloadFor(any(), any(), any(), any(), any(), any(), any()) }
     }
 
-    // A sticker whose bytes are not what its id claims gets no local file. The
-    // message keeps its url, and nothing is queued to try again.
     @Test
-    fun `a pushed sticker that is refused keeps rendering from its url`() = runTest {
-        val sticker = photo("m1").copy(type = MessageType.STICKER.name, stickerId = "e".repeat(64))
-        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns sticker
-        coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) } returns null
+    fun `a pushed Klipy GIF does not enqueue a push download`() = runTest {
+        val klipy = photo("m1").copy(type = MessageType.GIF.name, mediaUrl = "https://static.klipy.com/ii/abc/cat.gif")
+        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns klipy
 
         repository.reconcileFromPush(CHAT, "m1")
 
-        coVerify(timeout = 2_000) { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { messageDao.updateLocalUri(any(), any()) }
-        coVerify(exactly = 0) { mediaBackfillScheduler.retryDownloads() }
+        coVerify(exactly = 1) { messageDao.upsertRecord(match { it.id == "m1" }) }
+        coVerify(exactly = 0) { mediaBackfillScheduler.enqueuePushDownload() }
+        coVerify(exactly = 0) { mediaFileManager.downloadFor(any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `a pushed text message does not enqueue a push download`() = runTest {
+        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1").copy(mediaUrl = null, type = "TEXT")
+
+        repository.reconcileFromPush(CHAT, "m1")
+
+        coVerify(exactly = 0) { mediaBackfillScheduler.enqueuePushDownload() }
+    }
+
+    @Test
+    fun `a scheduler failure during push reconcile is swallowed and still returns Reconciled`() = runTest {
+        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1")
+        coEvery { mediaBackfillScheduler.enqueuePushDownload() } throws IllegalStateException("WorkManager unavailable")
+
+        val result = repository.reconcileFromPush(CHAT, "m1")
+
+        assertTrue(result is PushReconcileResult.Reconciled)
+        coVerify(exactly = 1) { mediaBackfillScheduler.enqueuePushDownload() }
     }
 
     @Test
@@ -281,41 +296,60 @@ class MessageRepositoryPushReconcileTest {
         coVerify(exactly = 0) { signalManager.ensureInitialized() }
     }
 
-    // ── Half 2: a failed download is handed to a network-constrained run ─────
+    // ── Half 2: foreground listener in-process auto-download & retry handoff ─────
 
     @Test
-    fun `a failed auto-download queues the retry`() = runTest {
-        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1")
+    fun `a foreground listener failed auto-download queues the retry`() = runTest {
+        every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
+        every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) } throws IOException("network went away")
 
-        repository.reconcileFromPush(CHAT, "m1")
+        repository.getMessages(CHAT).first()
 
         coVerify(timeout = 2_000, exactly = 1) { mediaBackfillScheduler.retryDownloads() }
         coVerify(exactly = 0) { messageDao.updateLocalUri("m1", any()) }
     }
 
     @Test
-    fun `a successful auto-download queues nothing`() = runTest {
-        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1")
+    fun `a foreground listener successful auto-download queues nothing`() = runTest {
+        every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
+        every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), photoUrl("m1"), any(), any(), any()) } returns File("/tmp/m1.jpg")
 
-        repository.reconcileFromPush(CHAT, "m1")
+        repository.getMessages(CHAT).first()
 
         coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", any()) }
+        coVerify(exactly = 0) { mediaBackfillScheduler.retryDownloads() }
+    }
+
+    // A sticker whose bytes are not what its id claims gets no local file. The
+    // message keeps its url, and nothing is queued to try again.
+    @Test
+    fun `a foreground sticker that is refused keeps rendering from its url`() = runTest {
+        val sticker = photo("m1").copy(type = MessageType.STICKER.name, stickerId = "e".repeat(64))
+        every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
+        every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(sticker))
+        coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) } returns null
+
+        repository.getMessages(CHAT).first()
+
+        coVerify(timeout = 2_000) { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { messageDao.updateLocalUri(any(), any()) }
         coVerify(exactly = 0) { mediaBackfillScheduler.retryDownloads() }
     }
 
     // A sticker's bubble would fetch it from the url anyway, and only the local
     // copy is checked against the id the message claims.
     @Test
-    fun `a pushed sticker is fetched even when auto-download is off`() = runTest {
+    fun `a foreground sticker is fetched even when auto-download is off`() = runTest {
         every { preferencesDataStore.autoDownloadFlow } returns flowOf(AutoDownloadOption.NEVER)
         val sticker = photo("m1").copy(type = MessageType.STICKER.name, stickerId = "e".repeat(64))
-        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns sticker
+        every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
+        every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(sticker))
         val saved = File("/data/files/stickers/sticker.webp")
         coEvery { mediaFileManager.downloadFor(CHAT, "m1", any(), any(), any(), any(), any()) } returns saved
 
-        repository.reconcileFromPush(CHAT, "m1")
+        repository.getMessages(CHAT).first()
 
         coVerify(timeout = 2_000) { messageDao.updateLocalUri("m1", saved.absolutePath) }
     }
@@ -323,14 +357,47 @@ class MessageRepositoryPushReconcileTest {
     // "Wi-Fi only" off Wi-Fi is the case the UNMETERED constraint exists for:
     // declining the download now must still leave a run waiting for Wi-Fi.
     @Test
-    fun `Wi-Fi only on mobile data queues the retry instead of downloading`() = runTest {
+    fun `Wi-Fi only on mobile data queues the retry instead of downloading in foreground listener`() = runTest {
         every { preferencesDataStore.autoDownloadFlow } returns flowOf(AutoDownloadOption.WIFI_ONLY)
-        coEvery { messageSource.fetchMessage(CHAT, "m1") } returns photo("m1")
+        every { messageDao.getMessagesByChatId(CHAT) } returns flowOf(emptyList())
+        every { messageSource.observeMessages(CHAT) } returns flowOf(listOf(photo("m1")))
 
-        repository.reconcileFromPush(CHAT, "m1")
+        repository.getMessages(CHAT).first()
 
         coVerify(timeout = 2_000, exactly = 1) { mediaBackfillScheduler.retryDownloads() }
         coVerify(exactly = 0) { mediaFileManager.downloadFor(any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `savePendingMediaForChat bounds concurrent downloads to at most 2`() = runTest {
+        val rows = (1..5).map { pendingRow("m$it") }
+        coEvery { messageDao.getMessagesWithoutLocalMediaForChat(CHAT) } returns rows
+        coEvery { messageDao.getMessagesWithoutLocalThumbForChat(CHAT) } returns emptyList()
+
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val twoRunning = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        coEvery { mediaFileManager.downloadFor(CHAT, any(), any(), any(), any(), any(), any()) } coAnswers {
+            val id = secondArg<String>()
+            val nowActive = active.incrementAndGet()
+            maxActive.accumulateAndGet(nowActive, ::maxOf)
+            if (nowActive == 2) twoRunning.complete(Unit)
+            if (id == "m1" || id == "m2") {
+                twoRunning.await()
+                release.complete(Unit)
+            } else {
+                release.await()
+            }
+            active.decrementAndGet()
+            File("/tmp/$id.jpg")
+        }
+
+        repository.ensureLocalCopiesForChat(CHAT)
+
+        assertEquals(2, maxActive.get())
+        coVerify(exactly = 5) { messageDao.updateLocalUri(any(), any()) }
     }
 
     @Test

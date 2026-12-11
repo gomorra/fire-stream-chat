@@ -16,6 +16,10 @@ import javax.inject.Singleton
 @Retention(AnnotationRetention.BINARY)
 annotation class DownloadClient
 
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class MediaDownloadClient
+
 @Module
 @InstallIn(SingletonComponent::class)
 object NetworkModule {
@@ -48,6 +52,23 @@ object NetworkModule {
             .writeTimeout(30, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.MINUTES)
             .pingInterval(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
+    // Cellular-tuned client for chat media blobs (.enc and plaintext media).
+    // No HTTP disk cache (MediaFileManager owns persistent local files and
+    // resumable `.enc.part` transfers). 15 s HTTP/2 ping detects half-open
+    // mobile sockets promptly; 3-minute callTimeout caps stalled downloads.
+    @Provides
+    @Singleton
+    @MediaDownloadClient
+    fun provideMediaDownloadOkHttpClient(): OkHttpClient =
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.MINUTES)
+            .pingInterval(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 }

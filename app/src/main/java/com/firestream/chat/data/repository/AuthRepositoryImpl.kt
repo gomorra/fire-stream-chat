@@ -197,6 +197,7 @@ class AuthRepositoryImpl @Inject constructor(
             stickerLibrarySync.signingOut {
                 database.clearAllTables()
                 signalDatabase.clearAllTables()
+                signalManager.resetInMemoryState()
                 backupManager.clearForSignOut()
                 authSource.signOut()
             }

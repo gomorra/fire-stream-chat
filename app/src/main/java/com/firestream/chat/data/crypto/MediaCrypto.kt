@@ -13,6 +13,8 @@
 
 package com.firestream.chat.data.crypto
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
@@ -104,11 +106,13 @@ object MediaCrypto {
         require(ivBytes.size == NONCE_BYTES) { "Expected $NONCE_BYTES-byte GCM nonce, got ${ivBytes.size}" }
 
         val keySpec = SecretKeySpec(keyBytes, "AES")
+        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
         val digest = MessageDigest.getInstance("SHA-256")
-        val digestOut = DigestOutputStream(output, digest)
+        val bufferedOut = BufferedOutputStream(output, CHUNK_SIZE)
+        val digestOut = DigestOutputStream(bufferedOut, digest)
         val headerBuf = ByteBuffer.allocate(HEADER_BYTES)
 
-        val pushback = PushbackInputStream(input, 1)
+        val pushback = PushbackInputStream(BufferedInputStream(input, CHUNK_SIZE), 1)
         val plainBuf = ByteArray(CHUNK_SIZE)
         var chunkIndex = 0L
         var totalCipherBytes = 0L
@@ -121,7 +125,6 @@ object MediaCrypto {
                 pushback.unread(nextByte)
             }
 
-            val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
             cipher.init(
                 Cipher.ENCRYPT_MODE,
                 keySpec,
@@ -231,9 +234,11 @@ object MediaCrypto {
         }
 
         val keySpec = SecretKeySpec(keyBytes, "AES")
+        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
         val digest = MessageDigest.getInstance("SHA-256")
-        val digestIn = DigestInputStream(input, digest)
+        val digestIn = DigestInputStream(BufferedInputStream(input, CHUNK_SIZE), digest)
         val pushback = PushbackInputStream(digestIn, 1)
+        val bufferedOut = BufferedOutputStream(output, CHUNK_SIZE)
         val header = ByteArray(HEADER_BYTES)
 
         var chunkIndex = 0L
@@ -259,7 +264,6 @@ object MediaCrypto {
                 pushback.unread(peek)
             }
 
-            val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
                 keySpec,
@@ -272,7 +276,7 @@ object MediaCrypto {
                 throw SecurityException("Encrypted media authentication failed at chunk $chunkIndex", e)
             }
             if (plain.isNotEmpty()) {
-                output.write(plain)
+                bufferedOut.write(plain)
             }
             chunkIndex++
             if (isFinal) {
@@ -291,7 +295,7 @@ object MediaCrypto {
                 throw SecurityException("Ciphertext SHA-256 mismatch")
             }
         }
-        output.flush()
+        bufferedOut.flush()
     }
 
     internal fun nonceForChunk(baseNonce: ByteArray, chunkIndex: Long): ByteArray {

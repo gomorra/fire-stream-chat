@@ -34,6 +34,48 @@ class MediaCryptoTest {
     }
 
     @Test
+    fun `five-chunk buffered stream preserves exact framing and detects late-chunk tamper`() {
+        val plain = Random(99).nextBytes(MediaCrypto.CHUNK_SIZE * 4 + 12_345)
+        val key = ByteArray(MediaCrypto.KEY_BYTES) { (it + 1).toByte() }
+        val iv = ByteArray(MediaCrypto.NONCE_BYTES) { (it + 10).toByte() }
+
+        val out1 = ByteArrayOutputStream()
+        val info1 = MediaCrypto.encryptStream(ByteArrayInputStream(plain), out1, key, iv)
+        val out2 = ByteArrayOutputStream()
+        val info2 = MediaCrypto.encryptStream(ByteArrayInputStream(plain), out2, key, iv)
+
+        val cipher = out1.toByteArray()
+        // Deterministic framing across repeated invocations with the same key/IV.
+        assertArrayEquals(cipher, out2.toByteArray())
+        assertEquals(info1.sha256B64, info2.sha256B64)
+
+        // Walk all 5 framed chunks and verify exact lengths.
+        var offset = 0
+        val chunkLengths = mutableListOf<Int>()
+        while (offset < cipher.size) {
+            val len = ByteBuffer.wrap(cipher, offset, 4).int
+            chunkLengths += len
+            offset += 4 + len
+        }
+        assertEquals(5, chunkLengths.size)
+        assertEquals(MediaCrypto.CHUNK_SIZE + MediaCrypto.GCM_TAG_BYTES, chunkLengths[0])
+        assertEquals(12_345 + MediaCrypto.GCM_TAG_BYTES, chunkLengths[4])
+
+        // Decryption reproduces exact plaintext.
+        val decrypted = ByteArrayOutputStream()
+        MediaCrypto.decryptStream(ByteArrayInputStream(cipher), decrypted, info1.keyB64, info1.ivB64, info1.sha256B64)
+        assertArrayEquals(plain, decrypted.toByteArray())
+
+        // Flipping a byte in chunk 3 fails GCM verification on the reused Cipher instance.
+        val tampered = cipher.copyOf()
+        val chunk3Pos = (0 until 3).sumOf { 4 + chunkLengths[it] } + 20
+        tampered[chunk3Pos] = (tampered[chunk3Pos].toInt() xor 0xFF).toByte()
+        assertThrows(SecurityException::class.java) {
+            MediaCrypto.decryptStream(ByteArrayInputStream(tampered), ByteArrayOutputStream(), info1.keyB64, info1.ivB64, null)
+        }
+    }
+
+    @Test
     fun `wrong key fails authentication`() {
         val plain = Random(7).nextBytes(100_000)
         val (cipher, info) = encryptBytes(plain)

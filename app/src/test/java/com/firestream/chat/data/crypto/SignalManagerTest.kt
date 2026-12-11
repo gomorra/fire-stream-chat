@@ -11,6 +11,7 @@ import com.firestream.chat.data.remote.source.AuthSource
 import com.firestream.chat.data.remote.source.KeySource
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
@@ -36,6 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 private const val ALICE = "alice"
@@ -197,8 +199,9 @@ class SignalManagerTest {
         assertEquals(1, bob.dao.getUnuploadedPreKeys().size)
         assertEquals(2, keyServer.remainingPreKeys(BOB))
 
-        // Next ensureInitialized flushes the pending pre-key to the server.
+        // Next ensureInitialized flushes the pending pre-key to the server in the background.
         bob.manager.ensureInitialized()
+        bob.manager.awaitBackgroundReplenish()
         assertEquals(0, bob.dao.getUnuploadedPreKeys().size)
         assertEquals(3, keyServer.remainingPreKeys(BOB))
     }
@@ -222,7 +225,11 @@ class SignalManagerTest {
 
     @Test
     fun `stale unlocked identity read does not tear down a session just rebuilt on the newer identity`() = runTest {
-        val (alice, bobOld) = registeredPair()
+        val now = AtomicLong(1_000L)
+        val alice = party(ALICE, clock = now::get)
+        val bobOld = party(BOB, clock = now::get)
+        alice.manager.ensureInitialized()
+        bobOld.manager.ensureInitialized()
         // Establish initial session with bobOld and remember bobOld's identity.
         val oldCipher = alice.manager.encrypt(BOB, "to-old")
         assertEquals("to-old", bobOld.manager.decrypt(ALICE, oldCipher))
@@ -230,13 +237,17 @@ class SignalManagerTest {
 
         // Bob re-registers with a new identity; Alice establishes a session with bobNew
         // and Bob replies once so Alice's subsequent sends use WHISPER_TYPE.
-        val bobNew = party(BOB)
+        val bobNew = party(BOB, clock = now::get)
         bobNew.manager.ensureInitialized()
+        // Advance past the identity cache TTL so Alice fetches bobNew's identity.
+        now.addAndGet(SignalManager.IDENTITY_KEY_CACHE_TTL_MS + 1L)
         val afterReregister = alice.manager.encrypt(BOB, "to-new-1")
         assertEquals("to-new-1", bobNew.manager.decrypt(ALICE, afterReregister))
         assertEquals("ack", alice.manager.decrypt(BOB, bobNew.manager.encrypt(ALICE, "ack")))
         val preKeysBefore = keyServer.remainingPreKeys(BOB)
 
+        // Advance past the identity cache TTL so the next encrypt performs an unlocked fetch.
+        now.addAndGet(SignalManager.IDENTITY_KEY_CACHE_TTL_MS + 1L)
         // Simulate a stale unlocked read returning oldIdentity on the first fetch,
         // while the re-fetch inside the lock sees bobNew's current identity.
         val staleInjected = AtomicInteger(0)
@@ -252,8 +263,9 @@ class SignalManagerTest {
     }
 
     @Test
-    fun `ensureInitialized replenishes when remote pool was drained even if local pre-keys remain`() = runTest {
-        val bob = party(BOB, batchSize = 5, lowWatermark = 3)
+    fun `ensureInitialized replenishes when remote pool was drained after cooldown even if local pre-keys remain`() = runTest {
+        val now = AtomicLong(1_000L)
+        val bob = party(BOB, batchSize = 5, lowWatermark = 3, clock = now::get)
         bob.manager.ensureInitialized()
         assertEquals(5, keyServer.remainingPreKeys(BOB))
 
@@ -262,8 +274,147 @@ class SignalManagerTest {
         assertEquals(0, keyServer.remainingPreKeys(BOB))
         assertEquals(5, bob.dao.countPreKeys())
 
+        // Within the 6h cooldown, ensureInitialized() does not hit remote count.
         bob.manager.ensureInitialized()
+        bob.manager.awaitBackgroundReplenish()
+        assertEquals(0, keyServer.remainingPreKeys(BOB))
+        assertEquals(0, keyServer.countRemoteCalls.get())
+
+        // Once the cooldown elapses, ensureInitialized() triggers background remote replenishment.
+        now.addAndGet(SignalManager.REMOTE_PREKEY_CHECK_INTERVAL_MS + 1L)
+        bob.manager.ensureInitialized()
+        bob.manager.awaitBackgroundReplenish()
+        assertEquals(1, keyServer.countRemoteCalls.get())
         assertEquals(5, keyServer.remainingPreKeys(BOB))
+    }
+
+    @Test
+    fun `ensureInitialized returns immediately without blocking on a hung countRemotePreKeys`() = runTest {
+        val now = AtomicLong(1_000L)
+        val bob = party(BOB, batchSize = 5, lowWatermark = 3, replenishTimeoutMs = 5_000L, clock = now::get)
+        bob.manager.ensureInitialized()
+
+        // Advance past cooldown and hang countRemotePreKeys until released.
+        now.addAndGet(SignalManager.REMOTE_PREKEY_CHECK_INTERVAL_MS + 1L)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        keyServer.onCountRemotePreKeys = { uid ->
+            if (uid == BOB) {
+                started.complete(Unit)
+                release.await()
+            }
+        }
+
+        // Must return promptly without waiting on the hung remote count.
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            withTimeout(500L) {
+                bob.manager.ensureInitialized()
+            }
+            withTimeout(1_000L) { started.await() }
+        }
+        release.complete(Unit)
+        bob.manager.awaitBackgroundReplenish()
+    }
+
+    @Test
+    fun `remote pre-key check throttles within cooldown and resets on sign-out`() = runTest {
+        val now = AtomicLong(1_000L)
+        val bob = party(BOB, batchSize = 5, lowWatermark = 3, clock = now::get)
+        bob.manager.ensureInitialized()
+        // Fresh registration already published keys, so no immediate remote count needed.
+        assertEquals(0, keyServer.countRemoteCalls.get())
+
+        // Simulate app restart / reset in-memory cooldown while local keys remain published.
+        bob.manager.resetInMemoryState()
+        bob.manager.ensureInitialized()
+        bob.manager.awaitBackgroundReplenish()
+        assertEquals(1, keyServer.countRemoteCalls.get())
+
+        // Repeated calls within cooldown do not trigger additional remote count queries.
+        now.addAndGet(SignalManager.REMOTE_PREKEY_CHECK_INTERVAL_MS - 1_000L)
+        repeat(3) {
+            bob.manager.ensureInitialized()
+            bob.manager.awaitBackgroundReplenish()
+        }
+        assertEquals(1, keyServer.countRemoteCalls.get())
+
+        // Resetting state (e.g. sign-out) clears cooldown so the next call checks again.
+        bob.manager.resetInMemoryState()
+        bob.manager.ensureInitialized()
+        bob.manager.awaitBackgroundReplenish()
+        assertEquals(2, keyServer.countRemoteCalls.get())
+    }
+
+    @Test
+    fun `encrypt hits short-TTL identity cache and invalidates on PREKEY_TYPE decrypt`() = runTest {
+        val now = AtomicLong(1_000L)
+        val alice = party(ALICE, clock = now::get)
+        val bob = party(BOB, clock = now::get)
+        alice.manager.ensureInitialized()
+        bob.manager.ensureInitialized()
+
+        // First encrypt fetches Bob's identity once and populates the cache.
+        val m1 = alice.manager.encrypt(BOB, "m1")
+        assertEquals("m1", bob.manager.decrypt(ALICE, m1))
+        val fetchesAfterFirst = keyServer.fetchIdentityCalls.get()
+        assertEquals(1, fetchesAfterFirst)
+
+        // Subsequent encrypts within 5 minutes reuse the cached identity with zero network reads.
+        now.addAndGet(SignalManager.IDENTITY_KEY_CACHE_TTL_MS - 1_000L)
+        val m2 = alice.manager.encrypt(BOB, "m2")
+        val m3 = alice.manager.encrypt(BOB, "m3")
+        assertEquals(1, keyServer.fetchIdentityCalls.get())
+        assertEquals("m2", bob.manager.decrypt(ALICE, m2))
+        assertEquals("m3", bob.manager.decrypt(ALICE, m3))
+
+        // Bob re-registers and initiates a new PREKEY session to Alice.
+        val bobNew = party(BOB, clock = now::get)
+        bobNew.manager.ensureInitialized()
+        val fromBobNew = bobNew.manager.encrypt(ALICE, "hi-new")
+        assertEquals(CiphertextMessage.PREKEY_TYPE, fromBobNew.signalType)
+
+        // Decrypting PREKEY_TYPE invalidates Alice's cached identity for BOB (even within TTL).
+        // Note: libsignal will fail or accept based on trusted identity; reset Alice's trusted
+        // identity for Bob as if a fresh contact or catch UntrustedIdentityException — either
+        // way, the cache entry for BOB is invalidated immediately.
+        runCatching { alice.manager.decrypt(BOB, fromBobNew) }
+
+        val fetchesBeforeNext = keyServer.fetchIdentityCalls.get()
+        val toBobNew = alice.manager.encrypt(BOB, "reply-after-prekey")
+        assertTrue(
+            "Expected live identity fetch after PREKEY_TYPE decrypt invalidated cache",
+            keyServer.fetchIdentityCalls.get() > fetchesBeforeNext,
+        )
+        assertEquals("reply-after-prekey", bobNew.manager.decrypt(ALICE, toBobNew))
+    }
+
+    @Test
+    fun `isCurrentIdentity always fetches live and invalidates identity cache on mismatch`() = runTest {
+        val now = AtomicLong(1_000L)
+        val alice = party(ALICE, clock = now::get)
+        val bob = party(BOB, clock = now::get)
+        alice.manager.ensureInitialized()
+        bob.manager.ensureInitialized()
+
+        val first = alice.manager.encrypt(BOB, "hello")
+        assertEquals(1, keyServer.fetchIdentityCalls.get())
+
+        // Even with a warm cache, isCurrentIdentity() reads live from keySource.
+        assertTrue(alice.manager.isCurrentIdentity(BOB, first.peerIdentity!!))
+        assertEquals(2, keyServer.fetchIdentityCalls.get())
+
+        // Bob re-registers within the cache TTL window.
+        val bobNew = party(BOB, clock = now::get)
+        bobNew.manager.ensureInitialized()
+
+        // isCurrentIdentity() detects the mismatch live and invalidates the cache.
+        assertFalse(alice.manager.isCurrentIdentity(BOB, first.peerIdentity!!))
+        assertEquals(3, keyServer.fetchIdentityCalls.get())
+
+        // Next encrypt() therefore fetches Bob's new identity live (not the stale cached one).
+        val after = alice.manager.encrypt(BOB, "after-reinstall")
+        assertTrue(keyServer.fetchIdentityCalls.get() >= 4)
+        assertEquals("after-reinstall", bobNew.manager.decrypt(ALICE, after))
     }
 
     @Test
@@ -301,6 +452,9 @@ class SignalManagerTest {
         batchSize: Int = 5,
         lowWatermark: Int = 2,
         replenishTimeoutMs: Long = SignalManager.DEFAULT_REPLENISH_TIMEOUT_MS,
+        remotePreKeyCheckIntervalMs: Long = SignalManager.REMOTE_PREKEY_CHECK_INTERVAL_MS,
+        identityKeyCacheTtlMs: Long = SignalManager.IDENTITY_KEY_CACHE_TTL_MS,
+        clock: () -> Long = System::currentTimeMillis,
     ): Party {
         val db = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext<Context>(), SignalDatabase::class.java
@@ -316,6 +470,9 @@ class SignalManagerTest {
                 preKeyBatchSize = batchSize,
                 preKeyLowWatermark = lowWatermark,
                 replenishTimeoutMs = replenishTimeoutMs,
+                remotePreKeyCheckIntervalMs = remotePreKeyCheckIntervalMs,
+                identityKeyCacheTtlMs = identityKeyCacheTtlMs,
+                clock = clock,
             ),
             dao,
         )
@@ -350,6 +507,12 @@ class SignalManagerTest {
         @Volatile
         var onFetchIdentity: ((uid: String) -> IdentityKey?)? = null
 
+        @Volatile
+        var onCountRemotePreKeys: (suspend (uid: String) -> Unit)? = null
+
+        val fetchIdentityCalls = AtomicInteger(0)
+        val countRemoteCalls = AtomicInteger(0)
+
         override suspend fun publishKeys(
             uid: String,
             identityKey: IdentityKey,
@@ -379,6 +542,8 @@ class SignalManagerTest {
         }
 
         override suspend fun countRemotePreKeys(uid: String, registrationId: Int): Int? {
+            countRemoteCalls.incrementAndGet()
+            onCountRemotePreKeys?.invoke(uid)
             val entry = entries[uid] ?: return null
             return synchronized(entry) {
                 if (entry.registrationId == registrationId) entry.oneTimePreKeys.size else 0
@@ -386,6 +551,7 @@ class SignalManagerTest {
         }
 
         override suspend fun fetchIdentityKey(uid: String): IdentityKey? {
+            fetchIdentityCalls.incrementAndGet()
             onFetchIdentity?.invoke(uid)?.let { return it }
             return entries[uid]?.identityKey
         }
