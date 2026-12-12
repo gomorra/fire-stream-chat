@@ -95,6 +95,13 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <activity
+            android:name=".data.util.ApkInstallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
             android:name=".ui.call.CallActivity"
             android:exported="false"
             android:showWhenLocked="true"
@@ -124,6 +131,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- PackageInstaller session callbacks for in-app APK updates.
+             Not exported — only this app's PendingIntent triggers it. -->
+        <receiver
+            android:name=".data.util.ApkInstallReceiver"
+            android:exported="false" />
 
         <!-- Timer alarms: fired by AlarmManager at the user's chosen wall-clock
              time. Not exported — only this app's PendingIntent triggers it. -->

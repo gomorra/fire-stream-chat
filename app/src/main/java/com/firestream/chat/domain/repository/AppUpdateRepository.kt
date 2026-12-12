@@ -36,7 +36,7 @@ interface AppUpdateRepository {
     /** Cancels the unique APK-download worker, if any. Partial file is kept on disk. */
     fun cancelUpdateDownload()
 
-    /** Hands the verified APK to the system installer (FileProvider + ACTION_VIEW). */
+    /** Hands the verified APK to the system installer via PackageInstaller. */
     suspend fun installUpdate(apkFile: File): Result<Unit>
 }
 

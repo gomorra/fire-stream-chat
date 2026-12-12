@@ -4,11 +4,8 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.content.FileProvider
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -177,15 +174,12 @@ class ApkDownloadWorker @AssistedInject constructor(
 
     private fun postInstallReadyNotification(apkFile: File) {
         ensureChannel()
-        val uri: Uri = FileProvider.getUriForFile(context, apkInstaller.authority, apkFile)
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+        val installIntent = apkInstaller.installActivityIntent(apkFile)
         // PendingIntent.getActivity from a notification tap qualifies for the
-        // background-activity-launch exemption; broadcasts do not. Using the
-        // activity PI lets the user install even when the app is backgrounded.
+        // background-activity-launch exemption; broadcasts do not. Launching
+        // ApkInstallActivity lets the app commit a PackageInstaller session
+        // (preserving full-screen notification access on Android 14+) even when
+        // the app is backgrounded.
         val pendingIntent = PendingIntent.getActivity(
             context,
             REQUEST_INSTALL,

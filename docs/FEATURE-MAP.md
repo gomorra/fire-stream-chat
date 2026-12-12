@@ -532,7 +532,9 @@ Sideload-style updates: a tag-driven CI workflow publishes signed APKs + per-fla
 | `app/src/main/java/com/firestream/chat/data/remote/update/UpdateManifestSource.kt` | OkHttp fetch of `latest-{flavor}.json` + `JSONObject` parse |
 | `app/src/main/java/com/firestream/chat/data/repository/AppUpdateRepositoryImpl.kt` | Compares manifest `versionCode` against `BuildConfig.VERSION_CODE` |
 | `app/src/main/java/com/firestream/chat/data/util/ApkDownloader.kt` | Streaming download to `cacheDir/apk_updates/`, sha256 verification, progress flow |
-| `app/src/main/java/com/firestream/chat/data/util/ApkInstaller.kt` | FileProvider + `ACTION_VIEW` install intent |
+| `app/src/main/java/com/firestream/chat/data/util/ApkInstaller.kt` | `PackageInstaller.Session` APK installer; carries over `USE_FULL_SCREEN_INTENT` on Android 14+ when granted |
+| `app/src/main/java/com/firestream/chat/data/util/ApkInstallReceiver.kt` | Receives `PackageInstaller` commit status and launches the system confirmation dialog |
+| `app/src/main/java/com/firestream/chat/data/util/ApkInstallActivity.kt` | Translucent trampoline for the "Update ready" notification tap so `PackageInstaller` runs under foreground BAL rules |
 | `app/src/main/java/com/firestream/chat/data/worker/UpdateCheckWorker.kt` | 24h periodic check, low-priority notification on new version |
 | `app/src/main/java/com/firestream/chat/FireStreamApp.kt` | Schedules `UpdateCheckWorker` on app start |
 | `app/src/main/java/com/firestream/chat/MainActivity.kt` + `navigation/NavGraph.kt` | `openSettings` extra → deep-link to Settings on notification tap |

@@ -21,6 +21,14 @@ It is not a feature gap and not tech debt — it is an unfinished check, and it 
 here because a cloud agent has no other way to learn that the work is not fully done.
 Delete an item once it has been verified (or once a fix for what the check found ships).
 
+### Full-screen alerts carryover across in-app updates (2026-12-12)
+
+`ApkInstaller` now installs via `PackageInstaller.Session` (`ApkInstallReceiver` + `ApkInstallActivity`) and sets `USE_FULL_SCREEN_INTENT` to `PERMISSION_STATE_GRANTED` on Android 14+ when already granted. Robolectric tests cover session params on API 33/34, streaming/commit/abandon, `SecurityException` fallback, and receiver confirmation launch. Verify on an Android 14+ device:
+
+1. With *Full screen notifications* enabled (*Settings → Notifications → Full-screen call alerts* shows **On**), install an in-app update from **Settings → Check for updates** and confirm the toggle stays **On** after the app restarts.
+2. Repeat by tapping the **Update ready** notification while the app is backgrounded — confirm the system installer dialog opens and *Full-screen call alerts* stays **On**.
+3. With *Full screen notifications* turned **Off**, install an in-app update and confirm it stays **Off** (not silently enabled).
+
 ### Image delivery optimization & 3-tier quality controls (2026-12-12)
 
 `docs/plans/done/image-delivery-optimization.md` Phases 1–4. JVM, Robolectric, Room migration (`36 → 37`), and Cloud Functions tests cover Signal non-blocking init/caching, `MediaCrypto`, resumable `Range` downloads + MediaStore streaming, `MediaBackfillScheduler`/`MediaBackfillWorker`, `MediaUploadLimiter`, `MediaDownloadState` bubble UI, ≤ 3 KiB inline WebP previews, 3-tier `ImageQuality` + `ImageMetadataStripper`, and `europe-west1` push trigger co-location. Verify on hardware & deploy:
