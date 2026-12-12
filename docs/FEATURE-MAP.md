@@ -63,7 +63,7 @@ Real-time call via WebRTC, signalled through Firestore, woken by a high-priority
 | `app/src/main/java/com/firestream/chat/ui/call/CallAudioRouteSheet.kt` | Route button + `ModalBottomSheet` of available routes; shared icon/label mapping |
 | `app/src/main/java/com/firestream/chat/ui/calls/CallsScreen.kt` | Call-log tab in MainScreen pager |
 | `app/src/main/java/com/firestream/chat/ui/calls/CallsViewModel.kt` | Call-log derived from message store |
-| `functions/index.js` | `sendCallPushNotification` Cloud Function — high-priority FCM on `calls/{id}` create, kept by FCM for 30 s, with the call's kind; `sendPushNotification` counts a call message as unread only when it was missed. `getTurnCredentials` — callable, hands a signed-in user the relay's servers and a one-day login |
+| `functions/index.js` | `sendCallPushNotification` Cloud Function (`europe-west1`) — high-priority FCM on `calls/{id}` create, kept by FCM for 30 s, with the call's kind; `sendPushNotification` (`europe-west1`) counts a call message as unread only when it was missed. `getTurnCredentials` — callable (default region), hands a signed-in user the relay's servers and a one-day login |
 | `functions/callPush.js` | What the call pushes decide: a missed call, the unread updates, the call push's Android options (tested by `functions/test/callPush.test.js`, `npm test`) |
 | `app/src/main/java/com/firestream/chat/data/remote/fcm/FCMService.kt` | `incoming_call` push → `CallService.startIncoming` with the call's kind, or the fallback ring when Android refuses the start; a call-message push notifies only a missed call (`callPushNotificationText`) |
 | `firestore.rules` | `calls/{callId}`: only the caller and the callee read and write it; the status only moves forward; each side writes its own SDP, its own ICE candidate list and its own entry under `media`; `video` is set at creation and never changes |
@@ -508,7 +508,7 @@ FCM-driven message + call wake-ups. Per-user unread counts in Firestore.
 | `app/src/pocketbase/java/com/firestream/chat/data/remote/pocketbase/PocketBaseMessageSource.kt` | `fetchMessage` — v0 stub, answers `null` (no FCM in that flavor) |
 | `app/src/main/java/com/firestream/chat/data/worker/MediaBackfillScheduler.kt` | `retryDownloads` — a failed auto-download queues one unique `MediaBackfillWorker` run (`media-download-retry`, KEEP; UNMETERED for "Wi-Fi only", nothing for "never") |
 | `app/src/main/java/com/firestream/chat/MainActivity.kt` | Reads `chatId` / `senderId` extras → deep link |
-| `functions/index.js` | `sendPushNotification` (on message create) + `sendCallPushNotification` (on call create) Cloud Functions |
+| `functions/index.js` | `sendPushNotification` (on message create, `europe-west1`, parallel chat + sender reads) + `sendReactionPushNotification` (on reaction add/change, `europe-west1`) + `sendCallPushNotification` (on call create, `europe-west1`) Cloud Functions (`functions/test/pushNotification.test.js`) |
 | `app/src/main/AndroidManifest.xml` | `FirebaseMessagingService` + `POST_NOTIFICATIONS` permission |
 | `app/src/test/java/com/firestream/chat/data/remote/fcm/ActiveChatTrackerTest.kt` | Suppression behaviour |
 | `app/src/test/java/com/firestream/chat/data/repository/MessageRepositoryPushReconcileTest.kt` | A pushed photo lands in Room and downloads with the chat closed; the open chat, a blocked sender, a missing document and a fetch that keeps failing write nothing; a fetch that fails once is tried again; the own-echo guard; a failed download, and "Wi-Fi only" off Wi-Fi, queue the retry once |

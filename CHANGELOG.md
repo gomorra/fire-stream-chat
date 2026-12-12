@@ -14,6 +14,7 @@ All notable changes to FireStream Chat. Format follows [Keep a Changelog](https:
 
 - **Faster, resumable cellular media delivery.** Removed blocking remote Signal pre-key counts and uncached identity lookups from chat open, send, and push paths; added HTTP `Range` resume for encrypted downloads with single-pass streaming decryption into MediaStore, newest-first backfill ordering with bounded concurrency, upload concurrency limiting for multi-photo batches, and non-blocking *Keep Original Images* local copying.
 - **Three-tier Image Quality (`Standard`, `High`, `Original`).** Replaced *Send Images in Full Quality* with a three-tier **Image Quality** setting (`Standard` 1600 px q80, `High` 4096 px q90, `Original` true original bytes without JPEG q100 bloat) and added a per-photo quality picker in the send preview screen.
+- **Co-located Cloud Function push triggers (`europe-west1`).** Moved `sendPushNotification`, `sendReactionPushNotification`, and `sendCallPushNotification` to `europe-west1` (keeping `getTurnCredentials` and `claimPreKeyBundle` in the default region for older clients) and parallelized the independent `chats/{chatId}` and `users/{senderId}` reads in `sendPushNotification`.
 
 ## [2.3.0] — 2026-11-30
 

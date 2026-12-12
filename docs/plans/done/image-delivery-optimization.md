@@ -1,6 +1,6 @@
 # Image Delivery Optimization & 3-Tier Quality Controls
 
-Status: proposed for owner review on 2026-12-11.
+Status: shipped in v2.4.0 on 2026-12-12.
 
 ## Problem
 

@@ -21,6 +21,17 @@ It is not a feature gap and not tech debt — it is an unfinished check, and it 
 here because a cloud agent has no other way to learn that the work is not fully done.
 Delete an item once it has been verified (or once a fix for what the check found ships).
 
+### Image delivery optimization & 3-tier quality controls (2026-12-12)
+
+`docs/plans/done/image-delivery-optimization.md` Phases 1–4. JVM, Robolectric, Room migration (`36 → 37`), and Cloud Functions tests cover Signal non-blocking init/caching, `MediaCrypto`, resumable `Range` downloads + MediaStore streaming, `MediaBackfillScheduler`/`MediaBackfillWorker`, `MediaUploadLimiter`, `MediaDownloadState` bubble UI, ≤ 3 KiB inline WebP previews, 3-tier `ImageQuality` + `ImageMetadataStripper`, and `europe-west1` push trigger co-location. Verify on hardware & deploy:
+
+1. Deploy Cloud Functions (`firebase deploy --only functions`), confirm via `firebase functions:list` that old `us-central1` Firestore triggers (`sendPushNotification`, `sendReactionPushNotification`, `sendCallPushNotification`) were removed (no duplicate push triggers), and inspect the Firebase Storage bucket region (Firebase Console → Storage → Files / Bucket details or `gcloud storage buckets describe gs://<bucket>`) to confirm whether blobs are already in Europe (`europe-west1` / `eur3`) or `us-*`.
+2. Two phones on mobile data (weak LTE/throttled), release build (1:1 E2EE): measure send → recipient visible latency for `Standard`, `High`, and `Original` (with `Include Photo Metadata` OFF and ON) and confirm `Original` file size matches the camera file (not 10–18 MB) and strips GPS/camera EXIF when OFF (while keeping *Keep Original Images* local copy untouched).
+3. Recipient with `Auto-download Media = WiFi only` on mobile data: confirm blurred inline preview + Download button with file size appears (no fake spinner), tapping downloads with determinate progress ring, and airplane-mode interruption shows Retry and resumes from partial bytes on reconnect.
+4. Recipient with `Auto-download Media = Always` and app backgrounded: send photo, wait 10–15 s, tap notification → confirm no 30 s frozen-socket hang.
+5. Send a 5-photo batch on mobile data: confirm photos arrive smoothly one/two at a time instead of stalling together.
+6. Confirm `sendPushNotification` fires once (no duplicates) after moving to `europe-west1`.
+
 ### Push-triggered app updates & auto-download hardening (2026-11-30)
 
 App-side topic subscription (`app_updates_<flavor>`), `FCMService` poke handling, `ApkDownloader` pre-download SHA-256 short-circuit, `ApkDownloadWorker` network retries + background notification fallback, `AppUpdateRepositoryImpl` stale-installed filtering, and `scripts/send-update-push.mjs` are all covered by JVM/Robolectric/Node tests. One-time setup & hardware check remaining:
@@ -752,10 +763,13 @@ recipient:
 1. Take a photo with the in-app camera, send it Standard → your own bubble and the
    fullscreen viewer must show it at full resolution with the right orientation (the copy
    keeps its EXIF, the encoding never had any); the recipient's copy must be 1600 px.
-2. Same photo sent HD → the recipient's copy is full size; yours is still the untouched
-   file (compare byte sizes in Files: yours keeps the camera's EXIF block).
+2. Same photo sent High or Original → the recipient's copy matches the chosen tier
+   (High up to 4096 px, or Original untouched/metadata-stripped); yours is still the
+   untouched file (compare byte sizes in Files: yours keeps the camera's EXIF block even
+   when *Include Photo Metadata* is OFF).
 3. Send a PNG or HEIC gallery pick → it must render in the bubble, the viewer and in
-   Google Photos under `Pictures/FireStream Images/` although its name ends in `.jpg`.
+   Google Photos under `Pictures/FireStream Images/` with its native `.png`/`.heic`
+   extension.
 4. Flight mode, send a photo, kill the app, go online → the retry must upload the
    encoding, not the original (the row persists nothing until the upload is through).
 
@@ -1427,11 +1441,9 @@ in 1.37.0 (`docs/plans/file-handling.md`). Ideas for the next round, none decide
 - The durable outbox itself shipped in step 6 of `docs/plans/offline-outbox.md` (queued sends, reconnect, reboot, retry with backoff — see *Pending on-device verification* above).
 - The plan is complete: the "Waiting for network…" hint (step 7) and received media catching up on reconnect without opening the chat (step 8, reconcile on push + a download retry) shipped — see *Pending on-device verification* above.
 - The message-info sheet still says "Message not delivered" for a message the worker failed because the recipient is blocked; a "you can't message this user" line needs a failure reason on the row.
-- A process killed mid-download after a push (the handler's budget ran out) re-queues nothing; if the daily backfill turns out too slow for that case on hardware, the push reconcile could queue the backfill run up front for a media message instead of only on failure.
 
 ### Performance & pagination (6.4)
 - Paginated message loading (Paging 3)
-- Lazy image loading with thumbnail placeholders
 - Database query optimisation with proper indices. `messages` has one on `(chatId, timestamp)`.
 - The message sync asks by `timestamp` until step 3 of `docs/plans/message-sync.md` ships. Two
   things then reach a chat only when it is opened:

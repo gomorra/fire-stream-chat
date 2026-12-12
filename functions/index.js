@@ -116,7 +116,7 @@ exports.syncPresenceToFirestore = onValueWritten(
 );
 
 exports.sendCallPushNotification = onDocumentCreated(
-    "calls/{callId}",
+    { document: "calls/{callId}", region: "europe-west1" },
     async (event) => {
         const callData = event.data.data();
         const callId = event.params.callId;
@@ -195,7 +195,7 @@ function diffAddedReactions(before, after) {
 }
 
 exports.sendReactionPushNotification = onDocumentUpdated(
-    "chats/{chatId}/messages/{messageId}",
+    { document: "chats/{chatId}/messages/{messageId}", region: "europe-west1" },
     async (event) => {
         // This trigger fires on every message update (status changes like
         // DELIVERED/READ included), so bail out before any Firestore reads
@@ -289,7 +289,7 @@ exports.sendReactionPushNotification = onDocumentUpdated(
 );
 
 exports.sendPushNotification = onDocumentCreated(
-    "chats/{chatId}/messages/{messageId}",
+    { document: "chats/{chatId}/messages/{messageId}", region: "europe-west1" },
     async (event) => {
         const messageData = event.data.data();
         const chatId = event.params.chatId;
@@ -299,8 +299,14 @@ exports.sendPushNotification = onDocumentCreated(
         logger.info(`New message in chat ${chatId} from ${senderId}`);
 
         try {
-            // 1. Get the chat document to find the participants
-            const chatSnap = await admin.firestore().collection("chats").doc(chatId).get();
+            // 1. Fetch the chat document and sender's display name concurrently
+            const db = admin.firestore();
+            const [chatSnap, senderSnap] = await Promise.all([
+                db.collection("chats").doc(chatId).get(),
+                senderId
+                    ? db.collection("users").doc(senderId).get()
+                    : Promise.resolve({ exists: false })
+            ]);
             if (!chatSnap.exists) {
                 logger.error(`Chat ${chatId} not found`);
                 return null;
@@ -310,31 +316,31 @@ exports.sendPushNotification = onDocumentCreated(
             const participants = chatData.participants || [];
             const chatType = chatData.type || "INDIVIDUAL";
 
-            // 2. Get sender's name for the notification
-            const senderSnap = await admin.firestore().collection("users").doc(senderId).get();
             const senderName = senderSnap.exists ? senderSnap.data().displayName : "New Message";
 
-            // 3. Identify recipients (all participants except the sender)
+            // 2. Identify recipients (all participants except the sender)
             const recipients = participants.filter(id => id !== senderId);
             if (recipients.length === 0) {
                 logger.info("No recipients found (could be a self-chat)");
                 return null;
             }
 
-            // 4. Increment per-user unread counts + send push notifications concurrently.
+            // 3. Increment per-user unread counts + send push notifications concurrently.
             // A call message counts as unread only when it was missed.
             const unread = unreadUpdates(messageData, recipients, admin.firestore.FieldValue.increment(1));
             const unreadPromise = Object.keys(unread).length > 0
-                ? admin.firestore().collection("chats").doc(chatId).update(unread)
+                ? db.collection("chats").doc(chatId).update(unread)
                 : Promise.resolve();
 
             const mentionsStr = Array.isArray(mentions) ? mentions.join(",") : "";
             const pushPromise = Promise.all(recipients.map(async (recipientId) => {
                 try {
                     const [receiverSnap, blockedSnap] = await Promise.all([
-                        admin.firestore().collection("users").doc(recipientId).get(),
-                        admin.firestore().collection("users").doc(recipientId)
-                            .collection("blockedUsers").doc(senderId).get()
+                        db.collection("users").doc(recipientId).get(),
+                        senderId
+                            ? db.collection("users").doc(recipientId)
+                                .collection("blockedUsers").doc(senderId).get()
+                            : Promise.resolve({ exists: false })
                     ]);
                     if (!receiverSnap.exists) {
                         logger.info(`Recipient ${recipientId} not found`);
@@ -355,7 +361,7 @@ exports.sendPushNotification = onDocumentCreated(
                         token: fcmToken,
                         data: {
                             chatId: chatId,
-                            senderId: senderId,
+                            senderId: senderId || "",
                             senderName: senderName || "New Message",
                             messageId: event.params.messageId,
                             chatType: chatType,
