@@ -10,6 +10,7 @@ import com.firestream.chat.data.remote.source.AuthSource
 import com.firestream.chat.data.util.VideoMetadata
 import com.firestream.chat.data.util.VideoTranscoder
 import com.firestream.chat.domain.model.AppError
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.MediaLimitException
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.repository.ChatRepository
@@ -65,7 +66,8 @@ class MessageRepositoryMediaSendFailureTest {
         every { Uri.parse(any()) } answers { mockk<Uri>(relaxed = true) }
 
         every { authSource.currentUserId } returns "uid1"
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(false)
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(false)
 
         coEvery { messageDao.insertOutbox(any()) } answers {
             insertedEntities += firstArg<MessageEntity>()

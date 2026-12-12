@@ -12,6 +12,7 @@ import com.firestream.chat.data.sticker.StickerFiles
 import com.firestream.chat.data.util.DocumentFiles
 import com.firestream.chat.data.util.DocumentInfo
 import com.firestream.chat.domain.model.AppError
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.MediaLimitException
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -229,7 +230,7 @@ class MessageRepositoryStickerGifSendTest {
     // The gallery and the share sheet send through sendMediaMessage.
     @Test
     fun `a media send of an image-gif is queued as a GIF, not as a photo to re-encode`() = runTest {
-        val result = repository.sendMediaMessage("chat1", "content://pick/funny", "image/GIF", "look", isHd = true, fileName = null)
+        val result = repository.sendMediaMessage("chat1", "content://pick/funny", "image/GIF", "look", imageQuality = ImageQuality.HIGH, fileName = null)
 
         assertTrue("queued: ${result.exceptionOrNull()}", result.isSuccess)
         val row = inserted.single().toDomain()
@@ -244,7 +245,7 @@ class MessageRepositoryStickerGifSendTest {
     fun `a media send of a GIF over the size limit is refused, like a GIF send`() = runTest {
         coEvery { documentFiles.describe("content://pick/huge") } returns DocumentInfo("huge.gif", MAX_GIF_BYTES + 1)
 
-        val result = repository.sendMediaMessage("chat1", "content://pick/huge", "image/gif", "", isHd = null, fileName = null)
+        val result = repository.sendMediaMessage("chat1", "content://pick/huge", "image/gif", "", imageQuality = null, fileName = null)
 
         assertTrue(result.exceptionOrNull() is MediaLimitException)
         assertTrue(inserted.isEmpty())
@@ -252,7 +253,7 @@ class MessageRepositoryStickerGifSendTest {
 
     @Test
     fun `a media send of a GIF the editor turned into a JPEG stays a photo`() = runTest {
-        val result = repository.sendMediaMessage("chat1", "file:///cache/edits/1.jpg", "image/jpeg", "", isHd = false, fileName = null)
+        val result = repository.sendMediaMessage("chat1", "file:///cache/edits/1.jpg", "image/jpeg", "", imageQuality = ImageQuality.STANDARD, fileName = null)
 
         assertTrue("queued: ${result.exceptionOrNull()}", result.isSuccess)
         assertEquals(MessageType.IMAGE, inserted.single().toDomain().type)

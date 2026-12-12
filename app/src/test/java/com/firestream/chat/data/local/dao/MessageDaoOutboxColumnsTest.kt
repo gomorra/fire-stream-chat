@@ -49,8 +49,18 @@ class MessageDaoOutboxColumnsTest {
         localUri = "content://picker/1",
     )
 
-    private val queued = MessageEntity.outbox(unsent, SendTarget.Peer("peer1"))
-        .copy(isStarred = true, outboxCiphertext = "cipher-1", outboxSignalType = 3, outboxPeerIdentity = "id-1", outboxAttempts = 2)
+    private val queued = MessageEntity.outbox(
+        unsent,
+        SendTarget.Peer("peer1"),
+        outboxImageQuality = "ORIGINAL",
+        outboxIncludeMetadata = true,
+    ).copy(
+        isStarred = true,
+        outboxCiphertext = "cipher-1",
+        outboxSignalType = 3,
+        outboxPeerIdentity = "id-1",
+        outboxAttempts = 2,
+    )
 
     @Before
     fun setUp() {
@@ -117,6 +127,8 @@ class MessageDaoOutboxColumnsTest {
         assertEquals(3, row.outboxSignalType)
         assertEquals("id-1", row.outboxPeerIdentity)
         assertEquals(2, row.outboxAttempts)
+        assertEquals("ORIGINAL", row.outboxImageQuality)
+        assertEquals(true, row.outboxIncludeMetadata)
     }
 
     @Test
@@ -148,6 +160,8 @@ class MessageDaoOutboxColumnsTest {
         assertNull(row.outboxSignalType)
         assertNull(row.outboxPeerIdentity)
         assertEquals(0, row.outboxAttempts)
+        assertNull(row.outboxImageQuality)
+        assertNull(row.outboxIncludeMetadata)
     }
 
     @Test
@@ -211,5 +225,7 @@ class MessageDaoOutboxColumnsTest {
         assertNull(row.outboxCiphertext)
         assertNull(row.outboxPeerIdentity)
         assertEquals(0, row.outboxAttempts)
+        assertNull(row.outboxImageQuality)
+        assertNull(row.outboxIncludeMetadata)
     }
 }

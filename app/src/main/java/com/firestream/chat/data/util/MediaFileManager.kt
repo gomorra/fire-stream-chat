@@ -4,8 +4,12 @@
 //   `filesDir/thumbs/`, and Downloads exports).
 // Owns: `@MediaDownloadClient` HTTP transfers with `Range`-based resume via
 //   `cacheDir/downloads/<id>.enc.part`, single-pass streaming decrypt into
-//   `IS_PENDING = 1` MediaStore entries, and per-key `inFlightDownloads` dedup
-//   with stale-download cancellation on explicit manual retry (`forceRestart`).
+//   `IS_PENDING = 1` MediaStore entries, per-key `inFlightDownloads` dedup with
+//   stale-download cancellation on explicit manual retry (`forceRestart`), the
+//   `downloadStates` (`StateFlow<Map<String, MediaDownloadState>>`) /
+//   `activeStateOwners` state machine (throttled progress across `Range` resume,
+//   error/retry/cancel transitions, excluding `thumb:*` transfers), and atomic
+//   `saveLocalThumbnailBytes` writes to `filesDir/thumbs/`.
 // Collaborators: MediaCrypto (chunked AES-256-GCM + SHA-256 verification),
 //   DocumentFiles, StickerDownloads, LegacyMediaBackupFetcher, FireStreamApp
 //   (24 h stale `.enc.part` cleanup on startup).
@@ -462,6 +466,8 @@ class MediaFileManager internal constructor(
         MessageType.IMAGE -> when (mimeType?.lowercase()) {
             "image/png" -> "png"
             "image/webp" -> "webp"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
             else -> "jpg"
         }
         else -> DocumentFiles.extensionFor(fileName = null, mimeType = mimeType, mediaUrl = null)
@@ -1113,6 +1119,8 @@ class MediaFileManager internal constructor(
         "png" -> "image/png"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
         "mp4" -> "video/mp4"
         else -> "application/octet-stream"
     }

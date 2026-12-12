@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.firestream.chat.domain.model.BackupFrequency
 import com.firestream.chat.domain.model.ChatFontSize
+import com.firestream.chat.domain.model.ImageQuality
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -37,9 +38,11 @@ enum class DictationLanguage(val tag: String) { GERMAN("de-DE"), ENGLISH("en-US"
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "fire_stream_prefs")
 
 @Singleton
-class PreferencesDataStore @Inject constructor(
-    @ApplicationContext private val context: Context
+class PreferencesDataStore internal constructor(
+    private val dataStore: DataStore<Preferences>
 ) {
+    @Inject
+    constructor(@ApplicationContext context: Context) : this(context.dataStore)
     // Appearance
     private val themeKey = stringPreferencesKey("app_theme")
 
@@ -63,6 +66,8 @@ class PreferencesDataStore @Inject constructor(
     // Storage
     private val autoDownloadKey = stringPreferencesKey("auto_download")
     private val sendImagesFullQualityKey = booleanPreferencesKey("send_images_full_quality")
+    private val imageQualityKey = stringPreferencesKey("image_quality")
+    private val includePhotoMetadataKey = booleanPreferencesKey("include_photo_metadata")
     private val keepOriginalImagesKey = booleanPreferencesKey("keep_original_images")
     private val videoQualityKey = stringPreferencesKey("video_quality")
 
@@ -126,116 +131,132 @@ class PreferencesDataStore @Inject constructor(
 
     // --- Theme ---
 
-    val appThemeFlow: Flow<AppTheme> = context.dataStore.data.map { prefs ->
+    val appThemeFlow: Flow<AppTheme> = dataStore.data.map { prefs ->
         runCatching { AppTheme.valueOf(prefs[themeKey] ?: AppTheme.SYSTEM.name) }
             .getOrDefault(AppTheme.SYSTEM)
     }
 
     suspend fun setAppTheme(theme: AppTheme) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[themeKey] = theme.name
         }
     }
 
     // --- Privacy ---
 
-    val readReceiptsFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val readReceiptsFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[readReceiptsKey] ?: true
     }
 
     suspend fun setReadReceipts(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[readReceiptsKey] = enabled }
+        dataStore.edit { prefs -> prefs[readReceiptsKey] = enabled }
     }
 
-    val lastSeenVisibleFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val lastSeenVisibleFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[lastSeenKey] ?: true
     }
 
     suspend fun setLastSeenVisible(visible: Boolean) {
-        context.dataStore.edit { prefs -> prefs[lastSeenKey] = visible }
+        dataStore.edit { prefs -> prefs[lastSeenKey] = visible }
     }
 
-    val screenSecurityFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val screenSecurityFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[screenSecurityKey] ?: false
     }
 
     suspend fun setScreenSecurity(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[screenSecurityKey] = enabled }
+        dataStore.edit { prefs -> prefs[screenSecurityKey] = enabled }
     }
 
     // --- Notifications ---
 
-    val messageNotificationsFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val messageNotificationsFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[messageNotificationsKey] ?: true
     }
 
     suspend fun setMessageNotifications(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[messageNotificationsKey] = enabled }
+        dataStore.edit { prefs -> prefs[messageNotificationsKey] = enabled }
     }
 
-    val groupNotificationsFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val groupNotificationsFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[groupNotificationsKey] ?: true
     }
 
     suspend fun setGroupNotifications(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[groupNotificationsKey] = enabled }
+        dataStore.edit { prefs -> prefs[groupNotificationsKey] = enabled }
     }
 
-    val notificationSoundFlow: Flow<NotificationSound> = context.dataStore.data.map { prefs ->
+    val notificationSoundFlow: Flow<NotificationSound> = dataStore.data.map { prefs ->
         runCatching { NotificationSound.valueOf(prefs[notificationSoundKey] ?: NotificationSound.DEFAULT.name) }
             .getOrDefault(NotificationSound.DEFAULT)
     }
 
     suspend fun setNotificationSound(sound: NotificationSound) {
-        context.dataStore.edit { prefs -> prefs[notificationSoundKey] = sound.name }
+        dataStore.edit { prefs -> prefs[notificationSoundKey] = sound.name }
     }
 
-    val vibrationFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val vibrationFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[vibrationKey] ?: true
     }
 
     suspend fun setVibration(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[vibrationKey] = enabled }
+        dataStore.edit { prefs -> prefs[vibrationKey] = enabled }
     }
 
     // --- Full-screen notification access ---
 
     /** True once the user said *Not now* to the prompt. The prompt then stays away for good. */
-    val fullScreenAccessPromptDismissedFlow: Flow<Boolean> = context.dataStore.data
+    val fullScreenAccessPromptDismissedFlow: Flow<Boolean> = dataStore.data
         .map { prefs -> prefs[fullScreenAccessPromptDismissedKey] ?: false }
         .distinctUntilChanged()
 
     suspend fun setFullScreenAccessPromptDismissed() {
-        context.dataStore.edit { prefs -> prefs[fullScreenAccessPromptDismissedKey] = true }
+        dataStore.edit { prefs -> prefs[fullScreenAccessPromptDismissedKey] = true }
     }
 
     // --- Mention-only notifications ---
 
-    val mentionOnlyNotificationsFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val mentionOnlyNotificationsFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[mentionOnlyNotificationsKey] ?: false
     }
 
     suspend fun setMentionOnlyNotifications(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[mentionOnlyNotificationsKey] = enabled }
+        dataStore.edit { prefs -> prefs[mentionOnlyNotificationsKey] = enabled }
     }
 
     // --- Storage ---
 
-    val autoDownloadFlow: Flow<AutoDownloadOption> = context.dataStore.data.map { prefs ->
+    val autoDownloadFlow: Flow<AutoDownloadOption> = dataStore.data.map { prefs ->
         runCatching { AutoDownloadOption.valueOf(prefs[autoDownloadKey] ?: AutoDownloadOption.WIFI_ONLY.name) }
             .getOrDefault(AutoDownloadOption.WIFI_ONLY)
     }
 
     suspend fun setAutoDownload(option: AutoDownloadOption) {
-        context.dataStore.edit { prefs -> prefs[autoDownloadKey] = option.name }
+        dataStore.edit { prefs -> prefs[autoDownloadKey] = option.name }
     }
 
-    val sendImagesFullQualityFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
-        prefs[sendImagesFullQualityKey] ?: false
+    val imageQualityFlow: Flow<ImageQuality> = dataStore.data.map { prefs ->
+        val raw = prefs[imageQualityKey]
+        if (raw != null) {
+            runCatching { ImageQuality.valueOf(raw) }.getOrDefault(ImageQuality.STANDARD)
+        } else {
+            if (prefs[sendImagesFullQualityKey] == true) ImageQuality.ORIGINAL else ImageQuality.STANDARD
+        }
     }
 
-    suspend fun setSendImagesFullQuality(fullQuality: Boolean) {
-        context.dataStore.edit { prefs -> prefs[sendImagesFullQualityKey] = fullQuality }
+    suspend fun setImageQuality(quality: ImageQuality) {
+        dataStore.edit { prefs ->
+            prefs[imageQualityKey] = quality.name
+            prefs.remove(sendImagesFullQualityKey)
+        }
+    }
+
+    val includePhotoMetadataFlow: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[includePhotoMetadataKey] ?: false
+    }
+
+    suspend fun setIncludePhotoMetadata(include: Boolean) {
+        dataStore.edit { prefs -> prefs[includePhotoMetadataKey] = include }
     }
 
     /**
@@ -244,21 +265,21 @@ class PreferencesDataStore @Inject constructor(
      * decides what the recipient gets, this what stays on the phone — a photo
      * taken with the in-app camera has no other copy anywhere.
      */
-    val keepOriginalImagesFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val keepOriginalImagesFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[keepOriginalImagesKey] ?: false
     }
 
     suspend fun setKeepOriginalImages(keep: Boolean) {
-        context.dataStore.edit { prefs -> prefs[keepOriginalImagesKey] = keep }
+        dataStore.edit { prefs -> prefs[keepOriginalImagesKey] = keep }
     }
 
-    val videoQualityFlow: Flow<VideoQualityOption> = context.dataStore.data.map { prefs ->
+    val videoQualityFlow: Flow<VideoQualityOption> = dataStore.data.map { prefs ->
         runCatching { VideoQualityOption.valueOf(prefs[videoQualityKey] ?: VideoQualityOption.STANDARD.name) }
             .getOrDefault(VideoQualityOption.STANDARD)
     }
 
     suspend fun setVideoQuality(option: VideoQualityOption) {
-        context.dataStore.edit { prefs -> prefs[videoQualityKey] = option.name }
+        dataStore.edit { prefs -> prefs[videoQualityKey] = option.name }
     }
 
     // --- App updates ---
@@ -266,32 +287,32 @@ class PreferencesDataStore @Inject constructor(
     // Opt-in: when on and the device is on an unmetered (Wi-Fi) network, a newer
     // release APK downloads automatically in the background. Defaults off so
     // existing users keep the notify-only behavior.
-    val autoDownloadUpdatesFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val autoDownloadUpdatesFlow: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[autoDownloadUpdatesKey] ?: false
     }
 
     suspend fun setAutoDownloadUpdates(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[autoDownloadUpdatesKey] = enabled }
+        dataStore.edit { prefs -> prefs[autoDownloadUpdatesKey] = enabled }
     }
 
     // --- Chat ---
 
-    val dictationLanguageFlow: Flow<DictationLanguage> = context.dataStore.data.map { prefs ->
+    val dictationLanguageFlow: Flow<DictationLanguage> = dataStore.data.map { prefs ->
         runCatching { DictationLanguage.valueOf(prefs[dictationLanguageKey] ?: DictationLanguage.GERMAN.name) }
             .getOrDefault(DictationLanguage.GERMAN)
     }
 
     suspend fun setDictationLanguage(language: DictationLanguage) {
-        context.dataStore.edit { prefs -> prefs[dictationLanguageKey] = language.name }
+        dataStore.edit { prefs -> prefs[dictationLanguageKey] = language.name }
     }
 
-    val chatFontSizeFlow: Flow<Float> = context.dataStore.data.map { prefs ->
+    val chatFontSizeFlow: Flow<Float> = dataStore.data.map { prefs ->
         (prefs[chatFontSizeKey] ?: ChatFontSize.DEFAULT_SP)
             .coerceIn(ChatFontSize.MIN_SP, ChatFontSize.MAX_SP)
     }
 
     suspend fun setChatFontSize(sizeSp: Float) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[chatFontSizeKey] = sizeSp.coerceIn(ChatFontSize.MIN_SP, ChatFontSize.MAX_SP)
         }
     }
@@ -301,14 +322,14 @@ class PreferencesDataStore @Inject constructor(
     val recentEmojisFlow: Flow<List<String>> = recentsFlow(recentEmojisKey)
 
     /** A most-recent-first list kept as one comma-joined string, so no value may hold a comma. */
-    private fun recentsFlow(key: Preferences.Key<String>): Flow<List<String>> = context.dataStore.data.map { it.recents(key) }
+    private fun recentsFlow(key: Preferences.Key<String>): Flow<List<String>> = dataStore.data.map { it.recents(key) }
 
     private fun Preferences.recents(key: Preferences.Key<String>): List<String> =
         this[key]?.split(",")?.filter { it.isNotEmpty() }.orEmpty()
 
     /** Moves [value] to the front of the list under [key] and keeps the newest [cap]. */
     private suspend fun pushRecent(key: Preferences.Key<String>, value: String, cap: Int) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[key] = (listOf(value) + (prefs.recents(key) - value)).take(cap).joinToString(",")
         }
     }
@@ -320,23 +341,23 @@ class PreferencesDataStore @Inject constructor(
 
     // --- Last open chat ---
 
-    val lastChatIdFlow: Flow<String?> = context.dataStore.data.map { prefs ->
+    val lastChatIdFlow: Flow<String?> = dataStore.data.map { prefs ->
         prefs[lastChatIdKey]
     }
 
-    val lastRecipientIdFlow: Flow<String?> = context.dataStore.data.map { prefs ->
+    val lastRecipientIdFlow: Flow<String?> = dataStore.data.map { prefs ->
         prefs[lastRecipientIdKey]
     }
 
     suspend fun setLastOpenChat(chatId: String, recipientId: String) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[lastChatIdKey] = chatId
             prefs[lastRecipientIdKey] = recipientId
         }
     }
 
     suspend fun clearLastOpenChat() {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(lastChatIdKey)
             prefs.remove(lastRecipientIdKey)
             prefs.remove(lastChatScrollChatIdKey)
@@ -349,7 +370,7 @@ class PreferencesDataStore @Inject constructor(
     // The chatId fence guards against restoring a stale offset into the wrong chat
     // if the user switches chats before the offset write for the previous chat lands.
 
-    val lastChatScrollFlow: Flow<ScrollPos?> = context.dataStore.data.map { prefs ->
+    val lastChatScrollFlow: Flow<ScrollPos?> = dataStore.data.map { prefs ->
         val chatId = prefs[lastChatScrollChatIdKey] ?: return@map null
         val index = prefs[lastChatScrollIndexKey] ?: return@map null
         val offset = prefs[lastChatScrollOffsetKey] ?: 0
@@ -357,7 +378,7 @@ class PreferencesDataStore @Inject constructor(
     }
 
     suspend fun setLastChatScroll(chatId: String, index: Int, offset: Int) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[lastChatScrollChatIdKey] = chatId
             prefs[lastChatScrollIndexKey] = index
             prefs[lastChatScrollOffsetKey] = offset
@@ -366,47 +387,47 @@ class PreferencesDataStore @Inject constructor(
 
     // --- Last open list detail ---
 
-    val lastOpenListIdFlow: Flow<String?> = context.dataStore.data.map { prefs ->
+    val lastOpenListIdFlow: Flow<String?> = dataStore.data.map { prefs ->
         prefs[lastOpenListIdKey]
     }
 
     suspend fun setLastOpenListId(id: String) {
-        context.dataStore.edit { prefs -> prefs[lastOpenListIdKey] = id }
+        dataStore.edit { prefs -> prefs[lastOpenListIdKey] = id }
     }
 
     suspend fun clearLastOpenListId() {
-        context.dataStore.edit { prefs -> prefs.remove(lastOpenListIdKey) }
+        dataStore.edit { prefs -> prefs.remove(lastOpenListIdKey) }
     }
 
     // --- Last bottom-nav tab ---
 
-    val lastTabIndexFlow: Flow<Int> = context.dataStore.data.map { prefs ->
+    val lastTabIndexFlow: Flow<Int> = dataStore.data.map { prefs ->
         (prefs[lastTabIndexKey] ?: 0).coerceIn(0, 2)
     }
 
     suspend fun setLastTabIndex(index: Int) {
-        context.dataStore.edit { prefs -> prefs[lastTabIndexKey] = index.coerceIn(0, 2) }
+        dataStore.edit { prefs -> prefs[lastTabIndexKey] = index.coerceIn(0, 2) }
     }
 
     // --- Lists sort ---
 
-    val listSortOptionFlow: Flow<String> = context.dataStore.data.map { prefs ->
+    val listSortOptionFlow: Flow<String> = dataStore.data.map { prefs ->
         prefs[listSortOptionKey] ?: "MODIFIED"
     }
 
     suspend fun setListSortOption(option: String) {
-        context.dataStore.edit { prefs -> prefs[listSortOptionKey] = option }
+        dataStore.edit { prefs -> prefs[listSortOptionKey] = option }
     }
 
     // --- Pinned lists ---
 
-    val pinnedListIdsFlow: Flow<Set<String>> = context.dataStore.data.map { prefs ->
+    val pinnedListIdsFlow: Flow<Set<String>> = dataStore.data.map { prefs ->
         val raw = prefs[pinnedListIdsKey] ?: return@map emptySet()
         raw.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
     suspend fun setPinnedListIds(ids: Set<String>) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[pinnedListIdsKey] = ids.joinToString(",")
         }
     }
@@ -421,7 +442,7 @@ class PreferencesDataStore @Inject constructor(
      * library may hold the same stickers, or none of the folder's.
      */
     suspend fun clearStickerLists() {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(recentStickerIdsKey)
             prefs.remove(deletedStickerIdsKey)
             prefs.remove(whatsAppImportedUntilKey)
@@ -439,20 +460,20 @@ class PreferencesDataStore @Inject constructor(
      * naming service. Device-only, and cleared at sign-out.
      */
     val autoNameStickersFlow: Flow<Boolean> =
-        context.dataStore.data.map { it[autoNameStickersKey] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[autoNameStickersKey] ?: false }.distinctUntilChanged()
 
-    suspend fun autoNameStickers(): Boolean = context.dataStore.data.first()[autoNameStickersKey] ?: false
+    suspend fun autoNameStickers(): Boolean = dataStore.data.first()[autoNameStickersKey] ?: false
 
     suspend fun setAutoNameStickers(enabled: Boolean) {
-        context.dataStore.edit { prefs -> prefs[autoNameStickersKey] = enabled }
+        dataStore.edit { prefs -> prefs[autoNameStickersKey] = enabled }
     }
 
     /** Whether the backend refused the last look for a sticker's name, which a backend without the rules for it does. */
     val stickerNamingRefusedFlow: Flow<Boolean> =
-        context.dataStore.data.map { it[stickerNamingRefusedKey] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[stickerNamingRefusedKey] ?: false }.distinctUntilChanged()
 
     suspend fun setStickerNamingRefused(refused: Boolean) {
-        context.dataStore.edit { prefs -> prefs[stickerNamingRefusedKey] = refused }
+        dataStore.edit { prefs -> prefs[stickerNamingRefusedKey] = refused }
     }
 
     // --- The WhatsApp sticker folder at the last import ---
@@ -462,11 +483,11 @@ class PreferencesDataStore @Inject constructor(
      * from it last finished, or 0 before the first one. A file newer than this
      * is new to the user. Device-only.
      */
-    suspend fun whatsAppImportedUntil(): Long = context.dataStore.data.first()[whatsAppImportedUntilKey] ?: 0L
+    suspend fun whatsAppImportedUntil(): Long = dataStore.data.first()[whatsAppImportedUntilKey] ?: 0L
 
     /** Moves the mark forward to [lastModified]. It never moves back. */
     suspend fun markWhatsAppImported(lastModified: Long) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             if (lastModified > (prefs[whatsAppImportedUntilKey] ?: 0L)) prefs[whatsAppImportedUntilKey] = lastModified
         }
     }
@@ -478,13 +499,13 @@ class PreferencesDataStore @Inject constructor(
      * import leaves them out. Device-only, and not a Room table: a version bump
      * would empty it.
      */
-    suspend fun deletedStickerIds(): Set<String> = context.dataStore.data.first()[deletedStickerIdsKey].orEmpty()
+    suspend fun deletedStickerIds(): Set<String> = dataStore.data.first()[deletedStickerIdsKey].orEmpty()
 
     /** Remembers [stickerIds] as deleted and takes them out of the sticker recents. */
     suspend fun rememberDeletedStickers(stickerIds: Collection<String>) {
         if (stickerIds.isEmpty()) return
         val ids = stickerIds.toSet()
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[deletedStickerIdsKey] = prefs[deletedStickerIdsKey].orEmpty() + ids
             val recents = prefs.recents(recentStickerIdsKey)
             if (recents.any { it in ids }) prefs[recentStickerIdsKey] = (recents - ids).joinToString(",")
@@ -495,7 +516,7 @@ class PreferencesDataStore @Inject constructor(
     suspend fun forgetDeletedStickers(stickerIds: Collection<String>) {
         if (stickerIds.isEmpty()) return
         val ids = stickerIds.toSet()
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val deleted = prefs[deletedStickerIdsKey].orEmpty()
             if (deleted.any { it in ids }) prefs[deletedStickerIdsKey] = deleted - ids
         }
@@ -509,9 +530,9 @@ class PreferencesDataStore @Inject constructor(
      */
     suspend fun klipyCustomerId(): String {
         // Read first: every request asks, and only the first one has to write.
-        context.dataStore.data.first()[klipyCustomerIdKey]?.let { return it }
+        dataStore.data.first()[klipyCustomerIdKey]?.let { return it }
         var id = ""
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             id = prefs[klipyCustomerIdKey] ?: UUID.randomUUID().toString().also { prefs[klipyCustomerIdKey] = it }
         }
         return id
@@ -519,32 +540,32 @@ class PreferencesDataStore @Inject constructor(
 
     /** Forgets the Klipy id, so the next user of this device gets one of their own. */
     suspend fun clearKlipyCustomerId() {
-        context.dataStore.edit { prefs -> prefs.remove(klipyCustomerIdKey) }
+        dataStore.edit { prefs -> prefs.remove(klipyCustomerIdKey) }
     }
 
     /** Whether the first-use notice of the GIFs tab and the online stickers was accepted on this device. */
     val klipyNoticeAcceptedFlow: Flow<Boolean> =
-        context.dataStore.data.map { it[klipyNoticeAcceptedKey] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[klipyNoticeAcceptedKey] ?: false }.distinctUntilChanged()
 
     suspend fun setKlipyNoticeAccepted() {
-        context.dataStore.edit { prefs -> prefs[klipyNoticeAcceptedKey] = true }
+        dataStore.edit { prefs -> prefs[klipyNoticeAcceptedKey] = true }
     }
 
     // --- Encrypted cloud backup ---
 
-    val lastBackupAtFlow: Flow<Long?> = context.dataStore.data
+    val lastBackupAtFlow: Flow<Long?> = dataStore.data
         .map { it[lastBackupAtKey] }
         .distinctUntilChanged()
 
-    val lastBackupSizeBytesFlow: Flow<Long?> = context.dataStore.data
+    val lastBackupSizeBytesFlow: Flow<Long?> = dataStore.data
         .map { it[lastBackupSizeBytesKey] }
         .distinctUntilChanged()
 
-    val lastBackupLegacyMediaCompleteFlow: Flow<Boolean> = context.dataStore.data
+    val lastBackupLegacyMediaCompleteFlow: Flow<Boolean> = dataStore.data
         .map { it[lastBackupLegacyMediaCompleteKey] ?: false }
         .distinctUntilChanged()
 
-    val backupFrequencyFlow: Flow<BackupFrequency> = context.dataStore.data
+    val backupFrequencyFlow: Flow<BackupFrequency> = dataStore.data
         .map { prefs ->
             runCatching { BackupFrequency.valueOf(prefs[backupFrequencyKey] ?: BackupFrequency.OFF.name) }
                 .getOrDefault(BackupFrequency.OFF)
@@ -552,18 +573,18 @@ class PreferencesDataStore @Inject constructor(
         .distinctUntilChanged()
 
     suspend fun setBackupFrequency(frequency: BackupFrequency) {
-        context.dataStore.edit { prefs -> prefs[backupFrequencyKey] = frequency.name }
+        dataStore.edit { prefs -> prefs[backupFrequencyKey] = frequency.name }
     }
 
-    val backupOverMobileDataFlow: Flow<Boolean> = context.dataStore.data
+    val backupOverMobileDataFlow: Flow<Boolean> = dataStore.data
         .map { it[backupOverMobileDataKey] ?: false }
         .distinctUntilChanged()
 
     suspend fun isBackupOverMobileData(): Boolean =
-        context.dataStore.data.first()[backupOverMobileDataKey] ?: false
+        dataStore.data.first()[backupOverMobileDataKey] ?: false
 
     suspend fun setBackupOverMobileData(allowed: Boolean) {
-        context.dataStore.edit { prefs -> prefs[backupOverMobileDataKey] = allowed }
+        dataStore.edit { prefs -> prefs[backupOverMobileDataKey] = allowed }
     }
 
     /**
@@ -573,13 +594,13 @@ class PreferencesDataStore @Inject constructor(
      * changes on passphrase rotation.
      */
     suspend fun getPendingUploadedLegacyIds(keyGen: String): Set<String> {
-        val prefs = context.dataStore.data.first()
+        val prefs = dataStore.data.first()
         if (prefs[backupPendingLegacyKeyGenKey] != keyGen) return emptySet()
         return prefs[backupPendingLegacyIdsKey].orEmpty()
     }
 
     suspend fun recordPendingUploadedLegacyId(keyGen: String, messageId: String) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             if (prefs[backupPendingLegacyKeyGenKey] != keyGen) {
                 prefs[backupPendingLegacyKeyGenKey] = keyGen
                 prefs[backupPendingLegacyIdsKey] = setOf(messageId)
@@ -590,7 +611,7 @@ class PreferencesDataStore @Inject constructor(
     }
 
     suspend fun clearPendingUploadedLegacyIds() {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(backupPendingLegacyKeyGenKey)
             prefs.remove(backupPendingLegacyIdsKey)
         }
@@ -601,7 +622,7 @@ class PreferencesDataStore @Inject constructor(
         sizeBytes: Long,
         legacyMediaComplete: Boolean,
     ) {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[lastBackupAtKey] = timestampMs
             prefs[lastBackupSizeBytesKey] = sizeBytes
             prefs[lastBackupLegacyMediaCompleteKey] = legacyMediaComplete
@@ -610,14 +631,14 @@ class PreferencesDataStore @Inject constructor(
     }
 
     suspend fun isRestorePromptResolved(): Boolean =
-        context.dataStore.data.first()[restorePromptResolvedKey] ?: false
+        dataStore.data.first()[restorePromptResolvedKey] ?: false
 
     suspend fun setRestorePromptResolved(resolved: Boolean) {
-        context.dataStore.edit { prefs -> prefs[restorePromptResolvedKey] = resolved }
+        dataStore.edit { prefs -> prefs[restorePromptResolvedKey] = resolved }
     }
 
     suspend fun clearBackupPreferences() {
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(lastBackupAtKey)
             prefs.remove(lastBackupSizeBytesKey)
             prefs.remove(lastBackupLegacyMediaCompleteKey)

@@ -25,11 +25,14 @@ import com.firestream.chat.data.util.MediaFileManager
 import com.firestream.chat.data.util.VideoTranscoder
 import com.firestream.chat.data.worker.MediaBackfillScheduler
 import com.firestream.chat.domain.model.ChatType
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.repository.ChatRepository
 import com.firestream.chat.domain.repository.ListRepository
 import com.firestream.chat.test.TestData
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * Builds a [MessageRepositoryImpl] for a test. Pass, by name, the collaborators
@@ -64,7 +67,10 @@ internal fun messageRepository(
     listRepository: dagger.Lazy<ListRepository> = mockk(relaxed = true),
     mediaFileManager: MediaFileManager = mockk(relaxed = true),
     videoTranscoder: VideoTranscoder = mockk(relaxed = true),
-    preferencesDataStore: PreferencesDataStore = mockk(relaxed = true),
+    preferencesDataStore: PreferencesDataStore = mockk(relaxed = true) {
+        every { imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
+        every { includePhotoMetadataFlow } returns flowOf(false)
+    },
     connectivityManager: ConnectivityManager = mockk(relaxed = true),
     userSource: UserSource = mockk(relaxed = true),
     blockCheck: BlockCheck = BlockCheck(userSource),

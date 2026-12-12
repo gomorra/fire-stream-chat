@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.firestream.chat.domain.model.ImageQuality
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -34,7 +35,7 @@ class ImageEditToolbarUiTest {
     fun `an unwired editor tool renders but is not clickable`() {
         composeTestRule.setContent {
             MaterialTheme {
-                ImageEditActions(isHd = false, onToggleHd = {}, onDownload = {})
+                ImageEditActions(imageQuality = ImageQuality.STANDARD, onToggleQuality = {}, onDownload = {})
             }
         }
 
@@ -51,8 +52,8 @@ class ImageEditToolbarUiTest {
         composeTestRule.setContent {
             MaterialTheme {
                 ImageEditActions(
-                    isHd = false,
-                    onToggleHd = {},
+                    imageQuality = ImageQuality.STANDARD,
+                    onToggleQuality = {},
                     onDownload = {},
                     onAdjust = { adjusts++ },
                 )
@@ -67,26 +68,40 @@ class ImageEditToolbarUiTest {
     fun `a video page offers download but neither HD nor the editor tools`() {
         composeTestRule.setContent {
             MaterialTheme {
-                ImageEditActions(isHd = null, showEditTools = false, onDownload = {})
+                ImageEditActions(imageQuality = null, showEditTools = false, onDownload = {})
             }
         }
 
         composeTestRule.onNodeWithText("HD").assertDoesNotExist()
+        composeTestRule.onNodeWithText("ORIG").assertDoesNotExist()
         composeTestRule.onNodeWithContentDescription("Adjust").assertDoesNotExist()
         composeTestRule.onNodeWithContentDescription("Draw").assertDoesNotExist()
         composeTestRule.onNodeWithContentDescription("Save to Downloads").assertIsDisplayed()
     }
 
     @Test
-    fun `the HD pill is present for an image and opens the sheet`() {
+    fun `the quality pill renders HD for High and ORIG for Original and opens the sheet`() {
         var toggles = 0
         composeTestRule.setContent {
             MaterialTheme {
-                ImageEditActions(isHd = true, onToggleHd = { toggles++ }, onDownload = {})
+                ImageEditActions(imageQuality = ImageQuality.HIGH, onToggleQuality = { toggles++ }, onDownload = {})
             }
         }
 
         composeTestRule.onNodeWithText("HD").assertHasClickAction().performClick()
+        assertEquals(1, toggles)
+    }
+
+    @Test
+    fun `the quality pill renders ORIG when Original is selected`() {
+        var toggles = 0
+        composeTestRule.setContent {
+            MaterialTheme {
+                ImageEditActions(imageQuality = ImageQuality.ORIGINAL, onToggleQuality = { toggles++ }, onDownload = {})
+            }
+        }
+
+        composeTestRule.onNodeWithText("ORIG").assertHasClickAction().performClick()
         assertEquals(1, toggles)
     }
 

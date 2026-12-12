@@ -95,6 +95,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.ImageEditGeometry
 import com.firestream.chat.domain.util.RasterOp
 import com.firestream.chat.domain.util.SourceImage
@@ -190,7 +191,7 @@ internal fun AdjustImageScreen(
     onDone: (Uri) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
-    isHd: Boolean = false,
+    imageQuality: ImageQuality = ImageQuality.STANDARD,
     services: ImageEditServices = ImageEditServices(),
     /**
      * Every batch item's current step, read at the moment Done flattens rather
@@ -390,7 +391,7 @@ internal fun AdjustImageScreen(
                 source = sourceImage,
                 ops = activeOps,
                 longEdge = stack.trailingLongEdge(),
-                isHd = isHd,
+                imageQuality = imageQuality,
                 callbacks = callbacks,
             )
 
@@ -834,7 +835,7 @@ private fun AdjustToolPanel(
     source: SourceImage?,
     ops: List<RasterOp>,
     longEdge: Int?,
-    isHd: Boolean,
+    imageQuality: ImageQuality,
     callbacks: AdjustCallbacks,
 ) {
     when (tool) {
@@ -895,7 +896,7 @@ private fun AdjustToolPanel(
             chip = { preset ->
                 AdjustChip(
                     label = preset?.toString() ?: "Original",
-                    detail = resizeDetail(source, ops, preset, isHd),
+                    detail = resizeDetail(source, ops, preset, imageQuality),
                     selected = preset == longEdge,
                     onClick = { callbacks.onResize(preset) },
                 )
@@ -952,12 +953,12 @@ private fun resizeDetail(
     source: SourceImage?,
     ops: List<RasterOp>,
     preset: Int?,
-    isHd: Boolean,
+    imageQuality: ImageQuality,
 ): String? {
     if (source == null) return null
     val withPreset = ops.filterNot { it is RasterOp.Resize } + listOfNotNull(preset?.let(RasterOp::Resize))
     val (width, height) = ImageEditGeometry.outputSize(source.width, source.height, withPreset)
-    val bytes = ImageEditGeometry.estimatedBytes(width, height, source, isHd)
+    val bytes = ImageEditGeometry.estimatedBytes(width, height, source, imageQuality)
     val size = formatBytes(bytes)
     return if (size.isEmpty()) "$width × $height" else "$width × $height · ~$size"
 }

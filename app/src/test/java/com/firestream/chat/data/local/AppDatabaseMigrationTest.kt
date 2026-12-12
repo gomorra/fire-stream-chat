@@ -89,6 +89,50 @@ class AppDatabaseMigrationTest {
             assertNull(row.thumbKey)
             assertNull(row.thumbIv)
             assertNull(row.thumbSha256)
+            assertNull(row.outboxImageQuality)
+            assertNull(row.outboxIncludeMetadata)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `AppDatabase v36 migrates cleanly to v37 and preserves rows`() {
+        val dbName = "app-migration-v36-37-test.db"
+        appHelper.createDatabase(dbName, 36).apply {
+            execSQL(
+                """
+                INSERT INTO messages (
+                    id, chatId, senderId, content, type, status, timestamp,
+                    reactions, isForwarded, readBy, deliveredTo, mentions, emojiSizes,
+                    isPinned, isHd, timerAlarmStyle, timerAlarmSound, isVideoCall,
+                    localUri, isStarred, outboxAttempts
+                ) VALUES (
+                    'm36', 'c1', 'u1', 'photo', 'IMAGE', 'SENT', 99999,
+                    '{}', 0, '{}', '{}', '[]', '{}',
+                    0, 1, 'DEFAULT', 'DEFAULT', 0,
+                    '/data/local/photo.jpg', 0, 0
+                )
+                """.trimIndent()
+            )
+            close()
+        }
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(*AppDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            db.openHelper.writableDatabase
+            assertEquals(AppDatabase.CURRENT_VERSION, db.openHelper.readableDatabase.version)
+
+            val row = runBlocking { db.messageDao().getMessageById("m36") }!!
+            assertEquals("photo", row.content)
+            assertTrue(row.isHd)
+            assertEquals("/data/local/photo.jpg", row.localUri)
+            assertNull(row.outboxImageQuality)
+            assertNull(row.outboxIncludeMetadata)
         } finally {
             db.close()
         }

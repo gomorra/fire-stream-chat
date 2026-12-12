@@ -24,6 +24,7 @@ import com.firestream.chat.data.local.PreferencesDataStore
 import com.firestream.chat.data.local.VideoQualityOption
 import com.firestream.chat.domain.model.AppError
 import com.firestream.chat.domain.model.AppUpdate
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.LocalBackupStatus
 import com.firestream.chat.domain.model.UpdateCheckResult
 import com.firestream.chat.domain.model.User
@@ -75,8 +76,9 @@ data class SettingsUiState(
     // Storage
     val cacheSize: Long = 0L,
     val autoDownload: AutoDownloadOption = AutoDownloadOption.WIFI_ONLY,
-    val sendImagesFullQuality: Boolean = false,
+    val imageQuality: ImageQuality = ImageQuality.STANDARD,
     val keepOriginalImages: Boolean = false,
+    val includePhotoMetadata: Boolean = false,
     val videoQuality: VideoQualityOption = VideoQualityOption.STANDARD,
     // Chat
     val dictationLanguage: DictationLanguage = DictationLanguage.GERMAN,
@@ -188,13 +190,18 @@ class SettingsViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            preferencesDataStore.sendImagesFullQualityFlow.collect { enabled ->
-                _uiState.value = _uiState.value.copy(sendImagesFullQuality = enabled)
+            preferencesDataStore.imageQualityFlow.collect { quality ->
+                _uiState.value = _uiState.value.copy(imageQuality = quality)
             }
         }
         viewModelScope.launch {
             preferencesDataStore.keepOriginalImagesFlow.collect { enabled ->
                 _uiState.value = _uiState.value.copy(keepOriginalImages = enabled)
+            }
+        }
+        viewModelScope.launch {
+            preferencesDataStore.includePhotoMetadataFlow.collect { include ->
+                _uiState.value = _uiState.value.copy(includePhotoMetadata = include)
             }
         }
         viewModelScope.launch {
@@ -270,12 +277,16 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { preferencesDataStore.setAutoDownload(option) }
     }
 
-    fun setSendImagesFullQuality(enabled: Boolean) {
-        viewModelScope.launch { preferencesDataStore.setSendImagesFullQuality(enabled) }
+    fun setImageQuality(quality: ImageQuality) {
+        viewModelScope.launch { preferencesDataStore.setImageQuality(quality) }
     }
 
     fun setKeepOriginalImages(enabled: Boolean) {
         viewModelScope.launch { preferencesDataStore.setKeepOriginalImages(enabled) }
+    }
+
+    fun setIncludePhotoMetadata(include: Boolean) {
+        viewModelScope.launch { preferencesDataStore.setIncludePhotoMetadata(include) }
     }
 
     fun setVideoQuality(option: VideoQualityOption) {

@@ -52,6 +52,7 @@ import com.firestream.chat.data.util.MediaFileManager
 import com.firestream.chat.data.util.MediaUploadLimiter
 import com.firestream.chat.data.util.VideoTranscoder
 import com.firestream.chat.data.util.rethrowIfCancellation
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -86,7 +87,13 @@ private enum class LocalFormat(val extension: String, val mimeType: String) {
 }
 
 /** An encoder's output in cacheDir, with the dimensions (and duration) the row needs from it. */
-private class Encoded(val file: File, val width: Int, val height: Int, val durationSec: Int?)
+private class Encoded(
+    val file: File,
+    val width: Int,
+    val height: Int,
+    val durationSec: Int?,
+    val mimeType: String,
+)
 
 /** Output of [OutboxSender.prepareMedia]: the ready row plus an optional staged original to copy concurrently with send. */
 private data class PreparedMedia(
@@ -179,9 +186,14 @@ class OutboxSender @Inject constructor(
         messageDao.incrementOutboxAttempts(messageId)
 
         val encryptMedia = messageWriter.willEncrypt(target)
+        val imageQuality = entity.outboxImageQuality
+            ?.let { runCatching { ImageQuality.valueOf(it) }.getOrNull() }
+            ?: if (stored.isHd) ImageQuality.HIGH else ImageQuality.STANDARD
+        val includeMetadata = entity.outboxIncludeMetadata ?: false
 
         val prepared = when (stored.type) {
-            MessageType.IMAGE, MessageType.VIDEO -> prepareMedia(stored, encryptMedia)
+            MessageType.IMAGE, MessageType.VIDEO ->
+                prepareMedia(stored, encryptMedia, imageQuality, includeMetadata)
             MessageType.DOCUMENT -> PreparedMedia(keepDocument(prepareMedia(withAudioDuration(stored), encryptMedia).row))
             // The document route: the bytes go out as they are, and the sender keeps the copy.
             MessageType.GIF -> PreparedMedia(keepDocument(prepareMedia(withImageBounds(stored), encryptMedia).row))
@@ -207,8 +219,15 @@ class OutboxSender @Inject constructor(
         // the staged outbox input so crash-atomicity is preserved.
         supervisorScope {
             val row = prepared.row
+            val originalExtension = pendingCopy.path
+                ?.let(::File)
+                ?.extension
+                ?.lowercase()
+                ?.takeIf { it.isNotEmpty() && it != "bin" }
+                ?: stored.mimeType?.let(::extensionForMimeType)
+                ?: extensionForMimeType(row.mimeType)
             val copyDeferred = async(Dispatchers.IO) {
-                mediaFileManager.copyToLocal(row.chatId, row.id, pendingCopy, LocalFormat.JPEG.extension)
+                mediaFileManager.copyToLocal(row.chatId, row.id, pendingCopy, originalExtension)
             }
             val encrypted = try {
                 reusableCiphertext(entity, target) ?: encodeOnce(row, target)
@@ -333,7 +352,12 @@ class OutboxSender @Inject constructor(
         return stored.takeIf { messageWriter.isReusable(peer, it) }
     }
 
-    private suspend fun prepareMedia(stored: Message, encryptMedia: Boolean): PreparedMedia {
+    private suspend fun prepareMedia(
+        stored: Message,
+        encryptMedia: Boolean,
+        imageQuality: ImageQuality = ImageQuality.STANDARD,
+        includeMetadata: Boolean = false,
+    ): PreparedMedia {
         // Already uploaded — a resumed row past its upload, or a forward, whose
         // media is the source message's — ONLY when its encryption state matches
         // the current mode (so toggling E2EE between retries never pairs a
@@ -363,10 +387,10 @@ class OutboxSender @Inject constructor(
         if (row.type == MessageType.IMAGE && row.mediaWidth == null &&
             preferencesDataStore.keepOriginalImagesFlow.first()
         ) {
-            return uploadKeepingOriginal(row, encryptMedia)
+            return uploadKeepingOriginal(row, encryptMedia, imageQuality, includeMetadata)
         }
         if (row.type in LOCAL_FILE_TYPES && row.mediaWidth == null) {
-            row = persist(encodeToLocalFile(row))
+            row = persist(encodeToLocalFile(row, imageQuality, includeMetadata))
         }
         row = ensureInlineImagePreview(row, encryptMedia)
         val thumbMatchesMode = row.mediaThumbnailUrl != null && (row.thumbKey != null) == encryptMedia
@@ -415,7 +439,7 @@ class OutboxSender @Inject constructor(
             }
         }
         val uploadMimeType = if (row.type in LOCAL_FILE_TYPES) {
-            LocalFormat.of(row.type).mimeType
+            row.mimeType ?: LocalFormat.of(row.type).mimeType
         } else {
             // A document uploads under the type it was picked as; a row from before
             // that was a column, under the type its staged copy's extension carries.
@@ -483,18 +507,22 @@ class OutboxSender @Inject constructor(
     }
 
     /** Compresses an IMAGE or transcodes a VIDEO, then copies the result into the app's media dir. */
-    private suspend fun encodeToLocalFile(row: Message): Message {
+    private suspend fun encodeToLocalFile(
+        row: Message,
+        imageQuality: ImageQuality,
+        includeMetadata: Boolean,
+    ): Message {
         val source = localUriOf(row)
         val encoded = if (row.type == MessageType.IMAGE) {
-            val result = imageCompressor.processImage(source, row.isHd)
-            Encoded(result.file, result.width, result.height, durationSec = null)
+            val result = imageCompressor.processImage(source, imageQuality, includeMetadata)
+            Encoded(result.file, result.width, result.height, durationSec = null, mimeType = result.mimeType)
         } else {
             // Read again rather than handed over from the repository's pre-insert
             // guard: a retry has only the row. Cheap next to the transcode itself.
             val metadata = videoTranscoder.ensureWithinLimits(source)
             val targetHeight = preferencesDataStore.videoQualityFlow.first().targetHeight
             val result = videoTranscoder.transcode(source, targetHeight, metadata)
-            Encoded(result.file, result.width, result.height, result.durationSec)
+            Encoded(result.file, result.width, result.height, result.durationSec, mimeType = LocalFormat.MP4.mimeType)
         }
         // Capture the encoded image byte length before deleting the temp output.
         val encodedFileSize = if (row.type == MessageType.IMAGE) {
@@ -505,7 +533,7 @@ class OutboxSender @Inject constructor(
         // The encoder output lives in cacheDir; the upload reads the local copy.
         val localFile = try {
             mediaFileManager.copyToLocal(
-                row.chatId, row.id, Uri.fromFile(encoded.file), LocalFormat.of(row.type).extension
+                row.chatId, row.id, Uri.fromFile(encoded.file), extensionForMimeType(encoded.mimeType)
             )
         } finally {
             encoded.file.delete()
@@ -516,38 +544,42 @@ class OutboxSender @Inject constructor(
             mediaHeight = encoded.height,
             duration = encoded.durationSec,
             fileSize = encodedFileSize,
+            mimeType = if (row.type == MessageType.IMAGE) encoded.mimeType else row.mimeType,
         )
     }
 
     /**
      * The "Keep Original Images" send: the backend gets the encoding at the row's
-     * HD setting, the media dir — what this user's own bubble shows and what the
-     * SENT row keeps — the untouched input.
+     * quality setting, the media dir — what this user's own bubble shows and what
+     * the SENT row keeps — the untouched input.
      *
      * Persists the completed upload before returning [PreparedMedia.pendingOriginalCopy]
      * so [send] can run `copyToLocal` concurrently with encryption + message write
      * without re-uploading (or desyncing E2EE media keys) on retry. If upload fails,
      * nothing is persisted so a retry starts cleanly.
      */
-    private suspend fun uploadKeepingOriginal(row: Message, encryptMedia: Boolean): PreparedMedia {
+    private suspend fun uploadKeepingOriginal(
+        row: Message,
+        encryptMedia: Boolean,
+        imageQuality: ImageQuality,
+        includeMetadata: Boolean,
+    ): PreparedMedia {
         val source = localUriOf(row)
-        val encoded = imageCompressor.processImage(source, row.isHd)
+        val encoded = imageCompressor.processImage(source, imageQuality, includeMetadata)
         val encodedFileSize = encoded.file.length().takeIf { it > 0L }
         val localThumbUri = generateAndSaveInlinePreview(row, source, encryptMedia) ?: row.localThumbUri
         val (mediaUrl, cipher) = try {
-            upload(row, Uri.fromFile(encoded.file), LocalFormat.JPEG.mimeType, encryptMedia)
+            upload(row, Uri.fromFile(encoded.file), encoded.mimeType, encryptMedia)
         } finally {
             encoded.file.delete()
         }
-        // The input as it is, whatever it is: the media dir names every image
-        // `.jpg`, and every decoder here sniffs the bytes, so a PNG or HEIC pick
-        // still renders — only its name says jpg.
         val uploaded = persist(
             row.copy(
                 localThumbUri = localThumbUri,
                 mediaWidth = encoded.width,
                 mediaHeight = encoded.height,
                 fileSize = encodedFileSize ?: cipher?.ciphertextSize?.takeIf { it > 0L } ?: row.fileSize,
+                mimeType = encoded.mimeType,
                 mediaUrl = mediaUrl,
                 mediaKey = cipher?.keyB64,
                 mediaIv = cipher?.ivB64,
@@ -649,6 +681,7 @@ class OutboxSender @Inject constructor(
             thumbIv = row.thumbIv,
             thumbSha256 = row.thumbSha256,
             fileSize = row.fileSize,
+            mimeType = row.mimeType,
         )
         return row
     }
@@ -668,10 +701,21 @@ class OutboxSender @Inject constructor(
      */
     private suspend fun renameLocalFile(row: Message, remoteId: String): String? {
         val current = row.localUri?.let(::File) ?: return null
-        val renamed = mediaFileManager.getLocalFile(row.chatId, remoteId, LocalFormat.of(row.type).extension)
+        val ext = current.extension.takeIf { it.isNotEmpty() }
+            ?: extensionForMimeType(row.mimeType ?: LocalFormat.of(row.type).mimeType)
+        val renamed = mediaFileManager.getLocalFile(row.chatId, remoteId, ext)
         if (!current.renameTo(renamed)) return current.absolutePath
         messageDao.updateLocalUri(remoteId, renamed.absolutePath)
         return renamed.absolutePath
+    }
+
+    private fun extensionForMimeType(mimeType: String?): String = when (mimeType?.lowercase()) {
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/heic" -> "heic"
+        "image/heif" -> "heif"
+        "video/mp4" -> "mp4"
+        else -> "jpg"
     }
 
     /** Storage object id for a video's JPEG thumbnail, derived from the media message id. */

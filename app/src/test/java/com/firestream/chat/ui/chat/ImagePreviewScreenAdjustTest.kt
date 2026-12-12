@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.RasterOp
 import com.firestream.chat.ui.chat.imageedit.ImageEditServices
 import org.junit.Assert.assertEquals
@@ -60,7 +61,7 @@ class ImagePreviewScreenAdjustTest {
                 ImagePreviewScreen(
                     items = items.toList(),
                     recentEmojis = emptyList(),
-                    defaultIsHd = false,
+                    defaultQuality = ImageQuality.STANDARD,
                     onEmojiUsed = {},
                     onSend = { sent = it },
                     onDownload = {},
@@ -234,7 +235,7 @@ class ImagePreviewScreenAdjustTest {
                 ImagePreviewScreen(
                     items = listOf(item()),
                     recentEmojis = emptyList(),
-                    defaultIsHd = false,
+                    defaultQuality = ImageQuality.STANDARD,
                     onEmojiUsed = {},
                     onSend = { sent = it },
                     onDownload = {},

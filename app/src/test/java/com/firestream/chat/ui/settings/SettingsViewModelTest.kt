@@ -11,6 +11,7 @@ import com.firestream.chat.data.local.PreferencesDataStore
 import com.firestream.chat.data.local.VideoQualityOption
 import com.firestream.chat.data.util.ApkInstaller
 import com.firestream.chat.domain.model.AppUpdate
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.LocalBackupStatus
 import com.firestream.chat.domain.model.UpdateCheckResult
 import com.firestream.chat.domain.model.User
@@ -113,8 +114,9 @@ class SettingsViewModelTest {
         every { preferencesDataStore.notificationSoundFlow } returns flowOf(NotificationSound.DEFAULT)
         every { preferencesDataStore.vibrationFlow } returns flowOf(true)
         every { preferencesDataStore.autoDownloadFlow } returns flowOf(AutoDownloadOption.WIFI_ONLY)
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(false)
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
         every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(false)
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(false)
         every { preferencesDataStore.videoQualityFlow } returns flowOf(VideoQualityOption.STANDARD)
         every { preferencesDataStore.dictationLanguageFlow } returns flowOf(DictationLanguage.GERMAN)
         every { preferencesDataStore.chatFontSizeFlow } returns flowOf(ChatFontSize.DEFAULT_SP)
@@ -177,6 +179,8 @@ class SettingsViewModelTest {
         assertEquals(NotificationSound.DEFAULT, state.notificationSound)
         assertTrue(state.vibration)
         assertEquals(AutoDownloadOption.WIFI_ONLY, state.autoDownload)
+        assertEquals(ImageQuality.STANDARD, state.imageQuality)
+        assertFalse(state.includePhotoMetadata)
         assertEquals(VideoQualityOption.STANDARD, state.videoQuality)
     }
 
@@ -597,6 +601,42 @@ class SettingsViewModelTest {
         advanceUntilIdle()
 
         coVerify(exactly = 1) { preferencesDataStore.setKeepOriginalImages(true) }
+    }
+
+    // ── Image quality & photo metadata ──────────────────────────────────────────
+
+    @Test
+    fun `init reflects persisted imageQuality and includePhotoMetadata`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.ORIGINAL)
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(true)
+        val vm = SettingsViewModel(authRepository, userRepository, preferencesDataStore, appUpdateRepository, apkInstaller, fullScreenIntentAccess, backupRepository, appContext)
+
+        advanceUntilIdle()
+
+        assertEquals(ImageQuality.ORIGINAL, vm.uiState.value.imageQuality)
+        assertTrue(vm.uiState.value.includePhotoMetadata)
+    }
+
+    @Test
+    fun `setImageQuality calls datastore`() = runTest {
+        coEvery { preferencesDataStore.setImageQuality(any()) } returns Unit
+        advanceUntilIdle()
+
+        viewModel.setImageQuality(ImageQuality.HIGH)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { preferencesDataStore.setImageQuality(ImageQuality.HIGH) }
+    }
+
+    @Test
+    fun `setIncludePhotoMetadata calls datastore`() = runTest {
+        coEvery { preferencesDataStore.setIncludePhotoMetadata(any()) } returns Unit
+        advanceUntilIdle()
+
+        viewModel.setIncludePhotoMetadata(true)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { preferencesDataStore.setIncludePhotoMetadata(true) }
     }
 
     // ── App update auto-download ────────────────────────────────────────────────

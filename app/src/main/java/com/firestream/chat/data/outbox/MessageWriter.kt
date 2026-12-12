@@ -3,15 +3,18 @@
 //   plaintext, and hands the write to MessageSource. The one owner of that
 //   decision for every 1:1-capable send.
 // Owns: the SUPPORTS_SIGNAL / BuildConfig.DEBUG build gate (a constructor value,
-//   so tests can take the encrypted branch) and packing 1:1 messages into a
-//   v=1 MessageEnvelope before encrypting. 1:1 E2EE is always on in Firebase
-//   release builds (no user opt-out).
+//   so tests can take the encrypted branch), packing 1:1 messages into a
+//   v=1 MessageEnvelope before encrypting, and reading `localThumbUri`
+//   (<= 3 KiB inline image preview via `readInlineThumbBase64` on `Dispatchers.IO`)
+//   into `ThumbPayload.inlineB64`. 1:1 E2EE is always on in Firebase release
+//   builds (no user opt-out).
 // Collaborators: OutboxSender (encode, persist the ciphertext on the row, then
 //   write — every queued send), MessageRepositoryImpl's broadcast fan-out (send —
 //   no row to keep the ciphertext on), SignalManager, MessageSource.
 //   SendTarget says whether there is a peer to encrypt for.
-// Don't put here: attempts, retries or any Room access — the row belongs to
-//   OutboxSender and this class keeps no state.
+// Don't put here: attempts, retries, mutable state, or any Room access — the
+//   row belongs to OutboxSender and this class only performs bounded `Dispatchers.IO`
+//   reads of the inline preview file during `encode()`.
 // endregion
 
 package com.firestream.chat.data.outbox

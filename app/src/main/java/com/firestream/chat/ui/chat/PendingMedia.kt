@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.ui.chat.imageedit.PendingCrop
 
 /**
@@ -38,8 +39,8 @@ internal data class PendingMedia(
     val originalUri: Uri,
     val mimeType: String,
     val caption: String = "",
-    /** `null` follows the global "send images in HD" preference; see §2.5. */
-    val isHd: Boolean? = null,
+    /** `null` follows the global "Image Quality" preference. */
+    val imageQuality: ImageQuality? = null,
     /** Every rasterized edit step, oldest → newest, as URI strings. */
     val editHistory: List<String> = emptyList(),
     /** `0` = [originalUri]; `n` = `editHistory[n - 1]`. */
@@ -165,9 +166,9 @@ internal data class PendingMedia(
         private const val EDITED_MIME_TYPE = "image/jpeg"
 
         /**
-         * Flattens to fixed-size `[originalUri, mime, caption, isHd, history,
-         * cursor]` runs so a pick — and everything the user has edited into it —
-         * survives rotation and process death.
+         * Flattens to fixed-size `[originalUri, mime, caption, imageQuality,
+         * history, cursor]` runs so a pick — and everything the user has edited
+         * into it — survives rotation and process death.
          *
          * The history is variable-length, which a `listSaver` cannot express
          * directly, so it is joined with `\n` into a single field: a URI cannot
@@ -183,7 +184,7 @@ internal data class PendingMedia(
                         it.originalUri.toString(),
                         it.mimeType,
                         it.caption,
-                        it.isHd?.toString().orEmpty(),
+                        it.imageQuality?.name.orEmpty(),
                         it.editHistory.joinToString("\n"),
                         it.editCursor.toString(),
                     )
@@ -197,7 +198,8 @@ internal data class PendingMedia(
                             originalUri = Uri.parse(parts[0]),
                             mimeType = parts[1],
                             caption = parts[2],
-                            isHd = parts[3].toBooleanStrictOrNull(),
+                            imageQuality = parts[3].takeIf { it.isNotEmpty() }
+                                ?.let { runCatching { ImageQuality.valueOf(it) }.getOrNull() },
                             editHistory = history,
                             editCursor = (parts[5].toIntOrNull() ?: 0).coerceIn(0, history.size),
                         )

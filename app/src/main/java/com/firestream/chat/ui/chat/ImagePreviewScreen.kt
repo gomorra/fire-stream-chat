@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.SizeEstimate
 import com.firestream.chat.ui.chat.imageedit.AdjustImageScreen
 import com.firestream.chat.ui.chat.imageedit.CropAspect
@@ -146,8 +147,8 @@ import kotlinx.coroutines.withContext
  * The caller gets the final list back through [onSend], captions, removals and
  * per-item HD already applied; [onDismiss] throws the whole batch away.
  *
- * [defaultIsHd] is the global "send images in HD" preference, used to render the
- * pill for an item whose own `isHd` is still null — that is, one the user has
+ * [defaultQuality] is the global "Image Quality" preference, used to render the
+ * pill for an item whose own `imageQuality` is still null — that is, one the user has
  * not overridden. Nothing here writes the preference back.
  *
  * ### Opening this screen has to take focus
@@ -177,7 +178,7 @@ import kotlinx.coroutines.withContext
 internal fun ImagePreviewScreen(
     items: List<PendingMedia>,
     recentEmojis: List<String>,
-    defaultIsHd: Boolean,
+    defaultQuality: ImageQuality,
     onEmojiUsed: (String) -> Unit,
     onSend: (List<PendingMedia>) -> Unit,
     onDownload: (PendingMedia) -> Unit,
@@ -230,8 +231,8 @@ internal fun ImagePreviewScreen(
     // Remembered against the URI it estimates, so the sheet's LaunchedEffect
     // does not restart on every recomposition and re-probe the same header.
     val currentUri = current.uri
-    val hdEstimate: suspend (Boolean) -> SizeEstimate? =
-        remember(currentUri, edit) { { hd -> edit.estimateSendSize(currentUri, hd) } }
+    val qualityEstimate: suspend (ImageQuality) -> SizeEstimate? =
+        remember(currentUri, edit) { { quality -> edit.estimateSendSize(currentUri, quality) } }
 
     // The page an editor screen is on, pinned to the pick's own URI rather than
     // to an index: an item can be removed from the thumbnail strip while the
@@ -435,8 +436,8 @@ internal fun ImagePreviewScreen(
         when (target.editor) {
             Editor.ADJUST -> AdjustImageScreen(
                 source = target.source,
-                isHd = drafts.firstOrNull { it.originalUri.toString() == target.key }
-                    ?.let { it.isHd ?: defaultIsHd } ?: defaultIsHd,
+                imageQuality = drafts.firstOrNull { it.originalUri.toString() == target.key }
+                    ?.let { it.imageQuality ?: defaultQuality } ?: defaultQuality,
                 services = edit,
                 liveSteps = liveSteps,
                 initialCrop = target.crop,
@@ -518,8 +519,8 @@ internal fun ImagePreviewScreen(
         // Tools top-right, opposite the back arrow. HD and the three editor entry
         // points are image-only; a video page keeps just the download button.
         ImageEditActions(
-            isHd = if (current.isVideo) null else (current.isHd ?: defaultIsHd),
-            onToggleHd = { showHdSheet = true },
+            imageQuality = if (current.isVideo) null else (current.imageQuality ?: defaultQuality),
+            onToggleQuality = { showHdSheet = true },
             showEditTools = !current.isVideo,
             onAdjust = { openEditor(Editor.ADJUST) },
             onOverlay = { openEditor(Editor.OVERLAY) },
@@ -660,10 +661,10 @@ internal fun ImagePreviewScreen(
 
     if (showHdSheet && !current.isVideo) {
         HdQualitySheet(
-            isHd = current.isHd ?: defaultIsHd,
-            estimate = hdEstimate,
-            onSelect = { hd ->
-                updateCurrent { it.copy(isHd = hd) }
+            selectedQuality = current.imageQuality ?: defaultQuality,
+            estimate = qualityEstimate,
+            onSelect = { quality ->
+                updateCurrent { it.copy(imageQuality = quality) }
                 showHdSheet = false
             },
             onDismiss = { showHdSheet = false },

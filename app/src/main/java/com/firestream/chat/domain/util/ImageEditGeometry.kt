@@ -1,5 +1,6 @@
 package com.firestream.chat.domain.util
 
+import com.firestream.chat.domain.model.ImageQuality
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -323,8 +324,8 @@ object ImageEditGeometry {
     /** q80 against a typical source encode — the standard row's discount. */
     private const val STANDARD_QUALITY_FACTOR = 0.85f
 
-    /** q100 against the same source — re-encoding at maximum quality inflates. */
-    private const val HD_QUALITY_FACTOR = 1.6f
+    /** q90 against a typical source encode — light compression without q100 bloat. */
+    private const val HIGH_QUALITY_FACTOR = 0.90f
 
     /** The decode target for a source of [width] × [height], capped on the long edge. */
     fun cappedSize(
@@ -449,22 +450,25 @@ object ImageEditGeometry {
     }
 
     /**
-     * Output dimensions for a send at [hd] or standard quality.
+     * Output dimensions for a send at [quality].
      *
-     * [standardMaxDimension] is the compressor's own long-edge cap, passed in
-     * rather than referenced: the number belongs to the data layer, and domain
-     * cannot import it. The rasterizer supplies `ImageCompressor.MAX_DIMENSION`,
-     * which is what keeps this estimate honest about what will actually be sent.
+     * [standardMaxDimension] and [highMaxDimension] are the compressor's own
+     * long-edge caps, passed in rather than referenced: the numbers belong to
+     * the data layer, and domain cannot import it.
      */
     fun estimatedDimensions(
         width: Int,
         height: Int,
-        hd: Boolean,
+        quality: ImageQuality,
         standardMaxDimension: Int,
+        highMaxDimension: Int = WORKING_MAX_DIMENSION,
     ): Pair<Int, Int> {
         if (width <= 0 || height <= 0) return 0 to 0
-        if (hd) return width to height
-        return resizedSize(width, height, standardMaxDimension)
+        return when (quality) {
+            ImageQuality.STANDARD -> resizedSize(width, height, standardMaxDimension)
+            ImageQuality.HIGH -> resizedSize(width, height, highMaxDimension)
+            ImageQuality.ORIGINAL -> width to height
+        }
     }
 
     /**
@@ -475,10 +479,12 @@ object ImageEditGeometry {
         width: Int,
         height: Int,
         sourceBytes: Long,
-        hd: Boolean,
+        quality: ImageQuality,
         standardMaxDimension: Int,
+        highMaxDimension: Int = WORKING_MAX_DIMENSION,
     ): SizeEstimate {
-        val (outputWidth, outputHeight) = estimatedDimensions(width, height, hd, standardMaxDimension)
+        val (outputWidth, outputHeight) =
+            estimatedDimensions(width, height, quality, standardMaxDimension, highMaxDimension)
         return SizeEstimate(
             width = outputWidth,
             height = outputHeight,
@@ -486,7 +492,7 @@ object ImageEditGeometry {
                 outputWidth = outputWidth,
                 outputHeight = outputHeight,
                 source = SourceImage(width, height, sourceBytes),
-                hd = hd,
+                quality = quality,
             ),
         )
     }
@@ -496,13 +502,6 @@ object ImageEditGeometry {
      * derived from [source] — the number a resize preset is labelled with, and
      * the arithmetic half of [estimatedSize].
      *
-     * Taken separately because the two callers know different things: the HD
-     * sheet knows only a source URI and asks what sending it costs, while the
-     * adjust screen already knows the exact output dimensions its own op stack
-     * produces and only needs them priced. Both price them the same way, which
-     * is the point of sharing this: a resize preset labelled `~340 KB` and an
-     * HD row labelled `about 340 KB` must not disagree about the same photo.
-     *
      * `0` when there is nothing to measure against, which the callers render as
      * no size line at all rather than as a confident zero.
      */
@@ -510,17 +509,28 @@ object ImageEditGeometry {
         outputWidth: Int,
         outputHeight: Int,
         source: SourceImage,
-        hd: Boolean,
+        quality: ImageQuality,
     ): Long {
         val sourcePixels = source.width.toLong() * source.height.toLong()
         val pixels = outputWidth.toLong() * outputHeight.toLong()
         if (sourcePixels <= 0 || pixels <= 0) return 0
+        if (quality == ImageQuality.ORIGINAL &&
+            source.bytes > 0 &&
+            outputWidth == source.width &&
+            outputHeight == source.height
+        ) {
+            return source.bytes
+        }
         val bytesPerPixel = if (source.bytes > 0) {
             (source.bytes.toFloat() / sourcePixels).coerceIn(MIN_BYTES_PER_PIXEL, MAX_BYTES_PER_PIXEL)
         } else {
             DEFAULT_BYTES_PER_PIXEL
         }
-        val factor = if (hd) HD_QUALITY_FACTOR else STANDARD_QUALITY_FACTOR
+        val factor = when (quality) {
+            ImageQuality.STANDARD -> STANDARD_QUALITY_FACTOR
+            ImageQuality.HIGH -> HIGH_QUALITY_FACTOR
+            ImageQuality.ORIGINAL -> 1.0f
+        }
         return (pixels * bytesPerPixel * factor).toLong()
     }
 }

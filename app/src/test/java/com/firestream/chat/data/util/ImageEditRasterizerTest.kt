@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.ImageEditGeometry
 import com.firestream.chat.domain.util.ImageOverlay
 import com.firestream.chat.domain.util.OverlayContent
@@ -331,25 +332,29 @@ class ImageEditRasterizerTest {
     }
 
     @Test
-    fun `estimateSize caps a standard send and keeps an HD one at source size`() = runTest {
+    fun `estimateSize caps Standard, keeps High at 4096 and Original at exact source bytes`() = runTest {
         val source = sourceImage(4000, 2000, "estimate.jpg")
+        val sourceBytes = File(requireNotNull(source.path)).length()
 
-        val standard = requireNotNull(rasterizer.estimateSize(source, hd = false))
-        val hd = requireNotNull(rasterizer.estimateSize(source, hd = true))
+        val standard = requireNotNull(rasterizer.estimateSize(source, ImageQuality.STANDARD))
+        val high = requireNotNull(rasterizer.estimateSize(source, ImageQuality.HIGH))
+        val original = requireNotNull(rasterizer.estimateSize(source, ImageQuality.ORIGINAL))
 
         assertEquals(1600, standard.width)
         assertEquals(800, standard.height)
-        assertEquals(4000, hd.width)
-        assertEquals(2000, hd.height)
-        // Standard is smaller in both dimensions and quality, so it must estimate
-        // smaller — the whole reason the sheet shows two numbers.
+        assertEquals(4000, high.width)
+        assertEquals(2000, high.height)
+        assertEquals(4000, original.width)
+        assertEquals(2000, original.height)
+        assertEquals(sourceBytes, original.bytes)
+        // Standard is smaller in both dimensions and quality, so it must estimate smaller.
         assertTrue(standard.bytes > 0)
-        assertTrue(hd.bytes > standard.bytes)
+        assertTrue(high.bytes > standard.bytes)
     }
 
     @Test
     fun `estimateSize returns null for a URI it cannot read`() = runTest {
-        assertNull(rasterizer.estimateSize(Uri.fromFile(File(context.cacheDir, "absent.jpg")), hd = false))
+        assertNull(rasterizer.estimateSize(Uri.fromFile(File(context.cacheDir, "absent.jpg")), ImageQuality.STANDARD))
     }
 
     // ── the byte budget ──────────────────────────────────────────────────────

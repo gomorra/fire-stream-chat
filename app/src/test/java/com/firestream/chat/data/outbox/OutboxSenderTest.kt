@@ -27,6 +27,7 @@ import com.firestream.chat.data.util.MediaUploadLimiter
 import com.firestream.chat.data.util.VideoMetadata
 import com.firestream.chat.data.util.VideoResult
 import com.firestream.chat.data.util.VideoTranscoder
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.Message
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -145,11 +146,12 @@ class OutboxSenderTest {
         coEvery {
             messageDao.updateSendProgress(
                 any(), any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any(), any(), any(),
             )
         } answers {
             val current = rows.getValue(firstArg())
             val nextFileSize: Long? = arg(14)
+            val nextMimeType: String? = arg(15)
             val row = current.copy(
                 localUri = arg(1),
                 localThumbUri = arg(2),
@@ -166,6 +168,7 @@ class OutboxSenderTest {
                     thumbIv = arg(12),
                     thumbSha256 = arg(13),
                     fileSize = nextFileSize ?: current.record.fileSize,
+                    mimeType = nextMimeType ?: current.record.mimeType,
                 ),
             )
             rows[row.id] = row
@@ -178,6 +181,7 @@ class OutboxSenderTest {
                     record = it.record.copy(status = secondArg()),
                     outboxRecipientId = null, outboxCiphertext = null, outboxSignalType = null,
                     outboxPeerIdentity = null, outboxAttempts = 0,
+                    outboxImageQuality = null, outboxIncludeMetadata = null,
                 )
             }
         }
@@ -319,8 +323,19 @@ class OutboxSenderTest {
     )
 
     /** Inserts [message] as the repository does, recording its target — and, for a re-attempt, earlier runs. */
-    private fun store(message: Message, target: SendTarget = SendTarget.NoPeer, attempts: Int = 0) {
-        rows[message.id] = MessageEntity.outbox(message, target).copy(outboxAttempts = attempts)
+    private fun store(
+        message: Message,
+        target: SendTarget = SendTarget.NoPeer,
+        attempts: Int = 0,
+        outboxImageQuality: String? = null,
+        outboxIncludeMetadata: Boolean? = null,
+    ) {
+        rows[message.id] = MessageEntity.outbox(
+            message = message,
+            target = target,
+            outboxImageQuality = outboxImageQuality,
+            outboxIncludeMetadata = outboxIncludeMetadata,
+        ).copy(outboxAttempts = attempts)
     }
 
     private fun sending(id: String, type: MessageType, localUri: String? = null) = Message(
@@ -605,13 +620,13 @@ class OutboxSenderTest {
     fun `an image is compressed at the row's HD setting, then each step persists before the next`() = runTest {
         val compressed = File.createTempFile("img_", ".jpg")
         store(sending("img1", MessageType.IMAGE, localUri = "content://picker/1").copy(isHd = true))
-        coEvery { imageCompressor.processImage(any(), any()) } returns
+        coEvery { imageCompressor.processImage(any(), any(), any()) } returns
             ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
         coEvery { mediaFileManager.copyToLocal("chat1", "img1", any(), "jpg") } returns File("/media/img1.jpg")
 
         sender.send("img1")
 
-        coVerify(exactly = 1) { imageCompressor.processImage(any(), fullQuality = true) }
+        coVerify(exactly = 1) { imageCompressor.processImage(any(), ImageQuality.HIGH, includeMetadata = false) }
         // Resume points in order: encoded file + dimensions, then the upload URL, then SENT.
         assertEquals(listOf("SENDING", "SENDING", "SENT"), persisted.map { it.status })
         assertEquals("/media/img1.jpg", persisted[0].localUri)
@@ -627,9 +642,29 @@ class OutboxSenderTest {
     }
 
     @Test
+    fun `outboxImageQuality ORIGINAL and outboxIncludeMetadata are forwarded and non-JPEG mimeType is preserved`() = runTest {
+        val compressed = File.createTempFile("img_", ".png")
+        store(
+            sending("imgOrig", MessageType.IMAGE, localUri = "content://picker/png").copy(isHd = true),
+            outboxImageQuality = ImageQuality.ORIGINAL.name,
+            outboxIncludeMetadata = true,
+        )
+        coEvery { imageCompressor.processImage(any(), any(), any()) } returns
+            ImageResult(compressed, width = 1200, height = 900, mimeType = "image/png")
+        coEvery { mediaFileManager.copyToLocal("chat1", "imgOrig", any(), "png") } returns File("/media/imgOrig.png")
+
+        sender.send("imgOrig")
+
+        coVerify(exactly = 1) { imageCompressor.processImage(any(), ImageQuality.ORIGINAL, includeMetadata = true) }
+        assertEquals(listOf(Upload("imgOrig", "image/png", reportsProgress = true)), uploads)
+        assertEquals("image/png", stored("imgOrig").mimeType)
+        assertEquals("/media/imgOrig.png", stored("imgOrig").localUri)
+    }
+
+    @Test
     fun `an upload failure keeps the compressed row, so the retry resumes without compressing again`() = runTest {
         store(sending("img1", MessageType.IMAGE, localUri = "content://picker/1"))
-        coEvery { imageCompressor.processImage(any(), any()) } answers {
+        coEvery { imageCompressor.processImage(any(), any(), any()) } answers {
             ImageResult(File.createTempFile("img_", ".jpg"), width = 800, height = 600, mimeType = "image/jpeg")
         }
         coEvery { mediaFileManager.copyToLocal(any(), any(), any(), any()) } returns File("/media/img1.jpg")
@@ -648,7 +683,7 @@ class OutboxSenderTest {
         coEvery { storageSource.uploadMedia(any(), any(), any(), any(), any()) } returns "https://storage.example/img1"
         sender.send("img1")
 
-        coVerify(exactly = 1) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 1) { imageCompressor.processImage(any(), any(), any()) }
         assertEquals(MessageStatus.SENT, stored("img1").status)
         assertTrue(writes.single().ifAbsent)
     }
@@ -663,7 +698,7 @@ class OutboxSenderTest {
 
         sender.send("img1")
 
-        coVerify(exactly = 0) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 0) { imageCompressor.processImage(any(), any(), any()) }
         assertEquals(listOf(Upload("img1", "image/jpeg", reportsProgress = true)), uploads)
     }
 
@@ -678,14 +713,14 @@ class OutboxSenderTest {
         every { Uri.parse("content://picker/1") } returns sourceUri
         every { Uri.fromFile(compressed) } returns encodedUri
         store(sending("img1", MessageType.IMAGE, localUri = "content://picker/1").copy(isHd = true))
-        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+        coEvery { imageCompressor.processImage(sourceUri, any(), any()) } returns
             ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
         coEvery { mediaFileManager.copyToLocal("chat1", "img1", sourceUri, "jpg") } returns File("/media/img1.jpg")
 
         sender.send("img1")
 
         // The encoding goes up at the row's HD setting; the input, not the encoding, is copied.
-        coVerify(exactly = 1) { imageCompressor.processImage(sourceUri, fullQuality = true) }
+        coVerify(exactly = 1) { imageCompressor.processImage(sourceUri, ImageQuality.HIGH, includeMetadata = false) }
         coVerify(exactly = 1) { storageSource.uploadMedia("chat1", "img1", encodedUri, "image/jpeg", any()) }
         coVerify(exactly = 1) { mediaFileManager.copyToLocal("chat1", "img1", sourceUri, "jpg") }
         assertEquals(listOf(Upload("img1", "image/jpeg", reportsProgress = true)), uploads)
@@ -708,7 +743,7 @@ class OutboxSenderTest {
     fun `with keep-original on, an upload failure persists nothing, so the retry encodes and uploads again`() = runTest {
         every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
         store(sending("img1", MessageType.IMAGE, localUri = "content://picker/1"))
-        coEvery { imageCompressor.processImage(any(), any()) } answers {
+        coEvery { imageCompressor.processImage(any(), any(), any()) } answers {
             ImageResult(File.createTempFile("img_", ".jpg"), width = 800, height = 600, mimeType = "image/jpeg")
         }
         coEvery { mediaFileManager.copyToLocal(any(), any(), any(), any()) } returns File("/media/img1.jpg")
@@ -733,7 +768,7 @@ class OutboxSenderTest {
         }
         sender.send("img1")
 
-        coVerify(exactly = 2) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 2) { imageCompressor.processImage(any(), any(), any()) }
         assertEquals(MessageStatus.SENT, stored("img1").status)
         assertEquals("/media/img1.jpg", stored("img1").localUri)
         assertTrue(writes.single().ifAbsent)
@@ -751,7 +786,7 @@ class OutboxSenderTest {
         sender.send("img1")
 
         // The encoding already in the media dir is what goes up; the input is long gone.
-        coVerify(exactly = 0) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 0) { imageCompressor.processImage(any(), any(), any()) }
         coVerify(exactly = 0) { mediaFileManager.copyToLocal(any(), any(), any(), any()) }
         assertEquals(listOf(Upload("img1", "image/jpeg", reportsProgress = true)), uploads)
         assertEquals(MessageStatus.SENT, stored("img1").status)
@@ -791,7 +826,7 @@ class OutboxSenderTest {
 
         sender.send("fwd1")
 
-        coVerify(exactly = 0) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 0) { imageCompressor.processImage(any(), any(), any()) }
         assertTrue(uploads.isEmpty())
         assertEquals("https://storage.example/source", writes.single().mediaUrl)
         assertEquals(MessageStatus.SENT, stored("fwd1").status)
@@ -1093,7 +1128,7 @@ class OutboxSenderTest {
         sender.send("gif1")
 
         assertEquals(listOf(Upload("gif1", "image/gif", reportsProgress = true)), uploads)
-        coVerify(exactly = 0) { imageCompressor.processImage(any(), any()) }
+        coVerify(exactly = 0) { imageCompressor.processImage(any(), any(), any()) }
         coVerify(exactly = 0) { mediaFileManager.copyToLocal(any(), any(), any(), any()) }
         val sent = stored("gif1")
         assertEquals(320, sent.mediaWidth)
@@ -1242,6 +1277,7 @@ class OutboxSenderTest {
             )
         }
 
+        val entered = AtomicInteger(0)
         val active = AtomicInteger(0)
         val maxActive = AtomicInteger(0)
         val twoStarted = CompletableDeferred<Unit>()
@@ -1249,12 +1285,13 @@ class OutboxSenderTest {
 
         coEvery { storageSource.uploadMedia(any(), any(), any(), any(), any()) } coAnswers {
             val id = secondArg<String>()
+            val entryOrder = entered.incrementAndGet()
             val now = active.incrementAndGet()
             maxActive.accumulateAndGet(now, ::maxOf)
             if (now == MediaUploadLimiter.MAX_CONCURRENT_MEDIA_UPLOADS) {
                 twoStarted.complete(Unit)
             }
-            if (id == "u1" || id == "u2") {
+            if (entryOrder <= MediaUploadLimiter.MAX_CONCURRENT_MEDIA_UPLOADS) {
                 twoStarted.await()
                 releaseFirstTwo.complete(Unit)
             } else {
@@ -1278,7 +1315,7 @@ class OutboxSenderTest {
         val capturedEnvelope = slot<String>()
         coEvery { signalManager.encrypt("peer1", capture(capturedEnvelope)) } returns
             EncryptedMessage("cipher-img", signalType = 3, peerIdentity = "id-1")
-        coEvery { imageCompressor.processImage(any(), any()) } returns
+        coEvery { imageCompressor.processImage(any(), any(), any()) } returns
             ImageResult(compressed, width = 1200, height = 900, mimeType = "image/jpeg")
         coEvery { mediaFileManager.copyToLocal("chat1", "imgSz", any(), "jpg") } returns File("/media/imgSz.jpg")
         store(sending("imgSz", MessageType.IMAGE, localUri = "content://picker/sz"), target = SendTarget.Peer("peer1"))
@@ -1300,7 +1337,7 @@ class OutboxSenderTest {
         val encodedUri = mockk<Uri>(relaxed = true)
         every { Uri.parse("content://picker/orig") } returns sourceUri
         every { Uri.fromFile(compressed) } returns encodedUri
-        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+        coEvery { imageCompressor.processImage(sourceUri, any(), any()) } returns
             ImageResult(compressed, width = 1000, height = 750, mimeType = "image/jpeg")
 
         val copyStarted = CompletableDeferred<Unit>()
@@ -1354,7 +1391,7 @@ class OutboxSenderTest {
         val encodedUri = mockk<Uri>(relaxed = true)
         every { Uri.parse("content://picker/orig-e2ee") } returns sourceUri
         every { Uri.fromFile(compressed) } returns encodedUri
-        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+        coEvery { imageCompressor.processImage(sourceUri, any(), any()) } returns
             ImageResult(compressed, width = 1080, height = 720, mimeType = "image/jpeg")
 
         val capturedEnvelope = slot<String>()
@@ -1416,7 +1453,7 @@ class OutboxSenderTest {
         val encodedUri = mockk<Uri>(relaxed = true)
         every { Uri.parse("content://picker/orig-copyfail") } returns sourceUri
         every { Uri.fromFile(compressed) } returns encodedUri
-        coEvery { imageCompressor.processImage(sourceUri, any()) } returns
+        coEvery { imageCompressor.processImage(sourceUri, any(), any()) } returns
             ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
         coEvery { signalManager.encrypt("peer1", any()) } returns
             EncryptedMessage("cipher-ko-2", signalType = 3, peerIdentity = "id-1")
@@ -1451,7 +1488,7 @@ class OutboxSenderTest {
         val capturedEnvelope = slot<String>()
         coEvery { signalManager.encrypt("peer1", capture(capturedEnvelope)) } returns
             EncryptedMessage("cipher-img-inline", signalType = 3, peerIdentity = "id-1")
-        coEvery { imageCompressor.processImage(any(), any()) } returns
+        coEvery { imageCompressor.processImage(any(), any(), any()) } returns
             ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
         coEvery { mediaFileManager.copyToLocal("chat1", "imgInline", any(), "jpg") } returns File("/media/imgInline.jpg")
         coEvery { imageCompressor.generateInlinePreview(any()) } returns thumbBytes
@@ -1472,7 +1509,7 @@ class OutboxSenderTest {
         val compressed = File.createTempFile("img_plain_", ".jpg").apply {
             writeBytes(ByteArray(1_000) { 0x05 })
         }
-        coEvery { imageCompressor.processImage(any(), any()) } returns
+        coEvery { imageCompressor.processImage(any(), any(), any()) } returns
             ImageResult(compressed, width = 800, height = 600, mimeType = "image/jpeg")
         coEvery { mediaFileManager.copyToLocal("chat1", "imgPlain", any(), "jpg") } returns File("/media/imgPlain.jpg")
 
@@ -1482,6 +1519,78 @@ class OutboxSenderTest {
 
         coVerify(exactly = 0) { imageCompressor.generateInlinePreview(any()) }
         coVerify(exactly = 0) { mediaFileManager.saveLocalThumbnailBytes(any(), any()) }
+    }
+
+    @Test
+    fun `keep-original STANDARD on staged png copies local as png, persists uploaded jpeg mimeType, and keeps png on PocketBase rename`() = runTest {
+        every { preferencesDataStore.keepOriginalImagesFlow } returns flowOf(true)
+        val stagedPath = "/data/outbox/imgPngOrig.png"
+        val sourceUri = mockk<Uri>(relaxed = true) {
+            every { scheme } returns null
+            every { path } returns stagedPath
+        }
+        val compressed = File.createTempFile("img_std_", ".jpg").apply {
+            writeBytes(ByteArray(3_456) { 0x07 })
+        }
+        val encodedUri = mockk<Uri>(relaxed = true)
+        every { Uri.parse(stagedPath) } returns sourceUri
+        every { Uri.fromFile(File(stagedPath)) } returns sourceUri
+        every { Uri.fromFile(compressed) } returns encodedUri
+
+        val tempMediaDir = java.nio.file.Files.createTempDirectory("outbox_media_png_").toFile().apply {
+            deleteOnExit()
+        }
+        val localPngFile = File(tempMediaDir, "imgPngOrig.png").apply {
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+            deleteOnExit()
+        }
+        val renamedPngFile = File(tempMediaDir, "server-imgPngOrig.png").apply {
+            deleteOnExit()
+        }
+
+        try {
+            every { outboxFiles.isDurable(localPngFile.absolutePath) } returns true
+            coEvery { imageCompressor.processImage(sourceUri, ImageQuality.STANDARD, includeMetadata = false) } returns
+                ImageResult(compressed, width = 1200, height = 900, mimeType = "image/jpeg")
+            coEvery { mediaFileManager.copyToLocal("chat1", "imgPngOrig", sourceUri, "png") } returns localPngFile
+            coEvery { mediaFileManager.getLocalFile("chat1", "server-imgPngOrig", "png") } returns renamedPngFile
+            coEvery { anyPlainWrite() } answers {
+                writes += Write(arg(2), arg(4), arg(7), arg(8), arg(10), ifAbsent = arg(20))
+                "server-${arg<String>(2)}"
+            }
+
+            store(
+                sending("imgPngOrig", MessageType.IMAGE, localUri = stagedPath).copy(mimeType = "image/png"),
+                outboxImageQuality = ImageQuality.STANDARD.name,
+            )
+
+            val sent = sender.send("imgPngOrig")
+
+            coVerify(exactly = 1) { imageCompressor.processImage(sourceUri, ImageQuality.STANDARD, includeMetadata = false) }
+            coVerify(exactly = 1) { mediaFileManager.copyToLocal("chat1", "imgPngOrig", sourceUri, "png") }
+            coVerify(exactly = 0) { mediaFileManager.copyToLocal("chat1", "imgPngOrig", sourceUri, "jpg") }
+            assertEquals(listOf(Upload("imgPngOrig", "image/jpeg", reportsProgress = true)), uploads)
+
+            // Both persisted SENDING checkpoints and the final SENT row carry the uploaded image/jpeg mimeType.
+            assertEquals("image/jpeg", persisted[0].mimeType)
+            assertEquals("image/jpeg", persisted[1].mimeType)
+            assertEquals(localPngFile.absolutePath, persisted[1].localUri)
+            assertEquals("image/jpeg", stored("server-imgPngOrig").mimeType)
+
+            // PocketBase ID swap renames the durable local file while preserving its .png extension.
+            coVerify(exactly = 1) { mediaFileManager.getLocalFile("chat1", "server-imgPngOrig", "png") }
+            coVerify(exactly = 1) { messageDao.updateLocalUri("server-imgPngOrig", renamedPngFile.absolutePath) }
+            assertEquals(MessageStatus.SENT, sent.status)
+            assertEquals("image/jpeg", sent.mimeType)
+            assertEquals(renamedPngFile.absolutePath, sent.localUri)
+            assertTrue("Renamed file must keep .png extension", sent.localUri?.endsWith(".png") == true)
+            assertTrue("Renamed .png file should exist on disk", renamedPngFile.exists())
+        } finally {
+            compressed.delete()
+            localPngFile.delete()
+            renamedPngFile.delete()
+            tempMediaDir.delete()
+        }
     }
 }
 

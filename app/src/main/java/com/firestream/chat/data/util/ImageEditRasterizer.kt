@@ -18,6 +18,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.annotation.VisibleForTesting
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.ImageEditGeometry
 import com.firestream.chat.domain.util.ImageOverlay
 import com.firestream.chat.domain.util.OverlayContent
@@ -220,8 +221,8 @@ class ImageEditRasterizer @Inject constructor(
         withContext(Dispatchers.IO) { probe(source) }
 
     /**
-     * Output dimensions and approximate encoded size for sending [source] with
-     * [hd] on or off, or null when the URI cannot be read at all — the sheet
+     * Output dimensions and approximate encoded size for sending [source] at
+     * [quality], or null when the URI cannot be read at all — the sheet
      * then renders its rows without a size line rather than with a confident
      * number nobody should trust.
      *
@@ -230,15 +231,16 @@ class ImageEditRasterizer @Inject constructor(
      * because nothing is decoded: the black-bitmap pathology is a property of a
      * subsampled decode, not of reading a header.
      */
-    suspend fun estimateSize(source: Uri, hd: Boolean): SizeEstimate? =
+    suspend fun estimateSize(source: Uri, quality: ImageQuality): SizeEstimate? =
         withContext(Dispatchers.IO) {
             val header = probe(source) ?: return@withContext null
             ImageEditGeometry.estimatedSize(
                 width = header.width,
                 height = header.height,
                 sourceBytes = header.bytes,
-                hd = hd,
+                quality = quality,
                 standardMaxDimension = ImageCompressor.MAX_DIMENSION,
+                highMaxDimension = ImageCompressor.HIGH_MAX_DIMENSION,
             )
         }
 

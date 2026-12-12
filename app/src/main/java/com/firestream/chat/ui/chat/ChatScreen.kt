@@ -256,7 +256,7 @@ fun ChatScreen(
     val downloadStatesMap by viewModel.downloadStates.collectAsState()
     val preparingFiles by viewModel.preparingFiles.collectAsState()
     // Global "send images in HD"; the send preview's per-image pill falls back to it.
-    val sendImagesFullQuality by viewModel.sendImagesFullQuality.collectAsState()
+    val defaultImageQuality by viewModel.defaultImageQuality.collectAsState()
     var messageText by rememberSaveable { mutableStateOf("") }
     // Tracks char-index → size multiplier for emojis inserted via the picker.
     // Indices are char offsets into messageText — set at the caret on insertion,
@@ -2661,7 +2661,7 @@ fun ChatScreen(
             ImagePreviewScreen(
                 items = pendingMedia,
                 recentEmojis = uiState.overlays.recentEmojis,
-                defaultIsHd = sendImagesFullQuality,
+                defaultQuality = defaultImageQuality,
                 onEmojiUsed = viewModel::addRecentEmoji,
                 onSend = { edited ->
                     closeViewerUnderPreview()

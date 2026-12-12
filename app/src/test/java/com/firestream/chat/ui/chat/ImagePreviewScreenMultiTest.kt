@@ -2,12 +2,15 @@ package com.firestream.chat.ui.chat
 
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import com.firestream.chat.domain.model.ImageQuality
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -36,7 +39,7 @@ class ImagePreviewScreenMultiTest {
 
     private fun setContent(
         items: List<PendingMedia>,
-        defaultIsHd: Boolean = false,
+        defaultQuality: ImageQuality = ImageQuality.STANDARD,
         onSend: (List<PendingMedia>) -> Unit = {},
         onDownload: (PendingMedia) -> Unit = {},
         onDismiss: () -> Unit = {},
@@ -46,7 +49,7 @@ class ImagePreviewScreenMultiTest {
                 ImagePreviewScreen(
                     items = items,
                     recentEmojis = emptyList(),
-                    defaultIsHd = defaultIsHd,
+                    defaultQuality = defaultQuality,
                     onEmojiUsed = {},
                     onSend = onSend,
                     onDownload = onDownload,
@@ -108,5 +111,21 @@ class ImagePreviewScreenMultiTest {
         composeTestRule.onNodeWithContentDescription("Back").performClick()
 
         assert(dismissed)
+    }
+
+    @Test
+    fun `selecting Original in the quality sheet updates the pill to ORIG and carries quality on send`() {
+        var sent: List<PendingMedia>? = null
+        setContent(batch(1), defaultQuality = ImageQuality.STANDARD, onSend = { sent = it })
+
+        composeTestRule.onNodeWithText("HD").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Original").performSemanticsAction(SemanticsActions.OnClick)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("ORIG").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Send").performClick()
+
+        assertEquals(ImageQuality.ORIGINAL, sent?.single()?.imageQuality)
     }
 }

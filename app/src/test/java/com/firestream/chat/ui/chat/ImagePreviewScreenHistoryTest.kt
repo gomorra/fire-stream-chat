@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.ui.chat.imageedit.ImageEditServices
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -52,7 +53,7 @@ class ImagePreviewScreenHistoryTest {
                 ImagePreviewScreen(
                     items = listOf(item),
                     recentEmojis = emptyList(),
-                    defaultIsHd = false,
+                    defaultQuality = ImageQuality.STANDARD,
                     onEmojiUsed = {},
                     onSend = onSend,
                     onDownload = {},

@@ -18,6 +18,7 @@ import com.firestream.chat.domain.command.CommandPayload
 import com.firestream.chat.domain.command.CommandRegistry
 import com.firestream.chat.domain.model.AppError
 import com.firestream.chat.domain.model.Chat
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.data.remote.LinkPreviewSource
 import com.firestream.chat.data.remote.fcm.ActiveChatTracker
 import com.firestream.chat.domain.model.ListType
@@ -310,18 +311,18 @@ class ChatViewModel @Inject constructor(
     internal fun sendMediaMessages(items: List<PendingMedia>) = messageSender.sendMediaMessages(items)
 
     /**
-     * The global "send images in HD" preference, for the send preview's HD pill.
+     * The global "Image Quality" preference, for the send preview's quality pill.
      *
      * Exposed directly rather than folded into a [ChatUiState] slice: it is a
      * read-only preference belonging to no manager's slice, and it is the
-     * *fallback* the preview renders when a `PendingMedia.isHd` is still null —
+     * *fallback* the preview renders when a `PendingMedia.imageQuality` is still null —
      * the per-item override lives on the item, never here. Eager so the pill has
      * the real value the first time the preview opens rather than flashing the
      * default.
      */
-    val sendImagesFullQuality: StateFlow<Boolean> =
-        preferencesDataStore.sendImagesFullQualityFlow
-            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val defaultImageQuality: StateFlow<ImageQuality> =
+        preferencesDataStore.imageQualityFlow
+            .stateIn(viewModelScope, SharingStarted.Eagerly, ImageQuality.STANDARD)
     fun sendVoiceMessage(uri: Uri, durationSeconds: Int) = messageSender.sendVoiceMessage(uri, durationSeconds)
     fun sendLocationMessage(latitude: Double, longitude: Double, comment: String = "") = messageSender.sendLocationMessage(latitude, longitude, comment)
     fun retrySend(message: Message) = messageSender.retrySend(message)
@@ -454,16 +455,16 @@ class ChatViewModel @Inject constructor(
     // ── Image editing ──
 
     /**
-     * Approximate output dimensions and byte size for sending [uri] at [hd] or
-     * standard quality — what the HD sheet's two rows are labelled with.
+     * Approximate output dimensions and byte size for sending [uri] at
+     * [quality] — what the quality sheet's three rows are labelled with.
      *
      * The rasterizer is injected here rather than into the sheet so no editor
      * composable touches Hilt (`docs/plans/image-editor.md` §2.2): every one
      * of them takes plain lambdas and is constructible in a Robolectric test
      * with a fake.
      */
-    internal suspend fun estimateSendSize(uri: Uri, hd: Boolean): SizeEstimate? =
-        imageEditRasterizer.estimateSize(uri, hd)
+    internal suspend fun estimateSendSize(uri: Uri, quality: ImageQuality): SizeEstimate? =
+        imageEditRasterizer.estimateSize(uri, quality)
 
     /** The source's true dimensions and file size — what a resize preset is labelled from. */
     internal suspend fun probeEditSource(uri: Uri): SourceImage? =

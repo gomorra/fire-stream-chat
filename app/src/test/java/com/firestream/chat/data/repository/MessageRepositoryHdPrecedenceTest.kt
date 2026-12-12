@@ -5,6 +5,7 @@ import com.firestream.chat.data.local.dao.MessageDao
 import com.firestream.chat.data.local.entity.MessageEntity
 import com.firestream.chat.data.outbox.OutboxSender
 import com.firestream.chat.data.remote.source.AuthSource
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.repository.ChatRepository
 import com.firestream.chat.domain.repository.ListRepository
 import io.mockk.Runs
@@ -19,17 +20,12 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * Per-image HD beats the global preference; a null follows it
- * (`docs/plans/image-editor.md` §2.5).
+ * Per-image [ImageQuality] beats the global preference; `null` falls through to it.
  *
- * Both halves matter. The override is the feature; the fall-through is the
- * promise that nothing changes for anyone who never touches the toggle — every
- * caller that does not offer the choice (the share sheet, a retry) omits the
- * argument entirely and must keep behaving as it did.
- *
- * Asserted on the optimistic Room row's `isHd`, which renders the HD badge.
- * [OutboxSender] reads the compressor's quality flag off that same row
- * (`OutboxSenderTest`), so badge and bytes have one source and cannot disagree.
+ * Asserted on the optimistic Room row's `isHd` (which renders the HD badge) and
+ * `outboxImageQuality` / `outboxIncludeMetadata` (which survive process death,
+ * offline queuing, and setting changes before retry). [OutboxSender] reads those
+ * same columns, so badge and bytes have one source and cannot disagree.
  */
 class MessageRepositoryHdPrecedenceTest {
 
@@ -46,6 +42,7 @@ class MessageRepositoryHdPrecedenceTest {
     @Before
     fun setUp() {
         every { authSource.currentUserId } returns "uid1"
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(false)
 
         coEvery { messageDao.insertOutbox(any()) } answers {
             insertedEntities += firstArg<MessageEntity>()
@@ -61,60 +58,84 @@ class MessageRepositoryHdPrecedenceTest {
         )
     }
 
-    private suspend fun send(isHd: Boolean?) {
+    private suspend fun send(imageQuality: ImageQuality?) {
         repository.sendMediaMessage(
             chatId = "chat1",
             uri = "content://pick/1",
             mimeType = "image/jpeg",
             caption = "",
-            isHd = isHd,
+            imageQuality = imageQuality,
         )
     }
 
     @Test
-    fun `per-item true wins over a global preference of false`() = runTest {
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(false)
+    fun `per-item HIGH wins over a global preference of STANDARD`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
 
-        send(isHd = true)
+        send(imageQuality = ImageQuality.HIGH)
 
-        assertEquals(true, insertedEntities.single().isHd)
+        val entity = insertedEntities.single()
+        assertEquals(true, entity.isHd)
+        assertEquals(ImageQuality.HIGH.name, entity.outboxImageQuality)
     }
 
     @Test
-    fun `per-item false wins over a global preference of true`() = runTest {
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(true)
+    fun `per-item ORIGINAL wins over a global preference of STANDARD`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(true)
 
-        send(isHd = false)
+        send(imageQuality = ImageQuality.ORIGINAL)
 
-        assertEquals(false, insertedEntities.single().isHd)
+        val entity = insertedEntities.single()
+        assertEquals(true, entity.isHd)
+        assertEquals(ImageQuality.ORIGINAL.name, entity.outboxImageQuality)
+        assertEquals(true, entity.outboxIncludeMetadata)
     }
 
     @Test
-    fun `a null override falls through to a global preference of true`() = runTest {
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(true)
+    fun `per-item STANDARD wins over a global preference of ORIGINAL`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.ORIGINAL)
 
-        send(isHd = null)
+        send(imageQuality = ImageQuality.STANDARD)
 
-        assertEquals(true, insertedEntities.single().isHd)
+        val entity = insertedEntities.single()
+        assertEquals(false, entity.isHd)
+        assertEquals(ImageQuality.STANDARD.name, entity.outboxImageQuality)
     }
 
     @Test
-    fun `a null override falls through to a global preference of false`() = runTest {
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(false)
+    fun `a null override falls through to global HIGH and ORIGINAL`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.HIGH)
 
-        send(isHd = null)
+        send(imageQuality = null)
 
-        assertEquals(false, insertedEntities.single().isHd)
+        val entity = insertedEntities.single()
+        assertEquals(true, entity.isHd)
+        assertEquals(ImageQuality.HIGH.name, entity.outboxImageQuality)
     }
 
     @Test
-    fun `a caller that omits the argument entirely still follows the preference`() = runTest {
-        // The default is what keeps every pre-existing call site — the share
-        // sheet among them — compiling and behaving exactly as before.
-        every { preferencesDataStore.sendImagesFullQualityFlow } returns flowOf(true)
+    fun `a null override falls through to global STANDARD`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
+
+        send(imageQuality = null)
+
+        val entity = insertedEntities.single()
+        assertEquals(false, entity.isHd)
+        assertEquals(ImageQuality.STANDARD.name, entity.outboxImageQuality)
+        assertEquals(false, entity.outboxIncludeMetadata)
+    }
+
+    @Test
+    fun `a caller that omits the argument entirely still follows the global preference`() = runTest {
+        every { preferencesDataStore.imageQualityFlow } returns flowOf(ImageQuality.ORIGINAL)
+        every { preferencesDataStore.includePhotoMetadataFlow } returns flowOf(true)
 
         repository.sendMediaMessage("chat1", "content://pick/1", "image/jpeg")
 
-        assertEquals(true, insertedEntities.single().isHd)
+        val entity = insertedEntities.single()
+        assertEquals(true, entity.isHd)
+        assertEquals(ImageQuality.ORIGINAL.name, entity.outboxImageQuality)
+        assertEquals(true, entity.outboxIncludeMetadata)
     }
 }

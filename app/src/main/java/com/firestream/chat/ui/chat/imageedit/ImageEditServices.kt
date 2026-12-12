@@ -3,6 +3,7 @@ package com.firestream.chat.ui.chat.imageedit
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.RasterOp
 import com.firestream.chat.domain.util.SizeEstimate
 import com.firestream.chat.domain.util.SourceImage
@@ -36,8 +37,8 @@ import com.firestream.chat.domain.util.SourceImage
  */
 @Immutable
 internal data class ImageEditServices(
-    /** Approximate output size for the HD sheet's two rows (§2.5). */
-    val estimateSendSize: suspend (Uri, Boolean) -> SizeEstimate? = { _, _ -> null },
+    /** Approximate output size for the quality sheet's three rows. */
+    val estimateSendSize: suspend (Uri, ImageQuality) -> SizeEstimate? = { _, _ -> null },
 
     /**
      * Whether a rasterized edit step is still on disk. `cacheDir` can be

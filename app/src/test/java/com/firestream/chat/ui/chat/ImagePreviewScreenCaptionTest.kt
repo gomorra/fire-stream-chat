@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.text.TextRange
+import com.firestream.chat.domain.model.ImageQuality
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -42,7 +43,7 @@ class ImagePreviewScreenCaptionTest {
                 ImagePreviewScreen(
                     items = listOf(pick),
                     recentEmojis = listOf("😀"),
-                    defaultIsHd = false,
+                    defaultQuality = ImageQuality.STANDARD,
                     onEmojiUsed = {},
                     onSend = onSend,
                     onDownload = {},

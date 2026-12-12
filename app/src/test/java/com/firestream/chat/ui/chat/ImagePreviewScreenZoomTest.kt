@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.doubleClick
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.RasterOp
 import com.firestream.chat.ui.chat.imageedit.CropAspect
 import com.firestream.chat.ui.chat.imageedit.ImageEditServices
@@ -81,7 +82,7 @@ class ImagePreviewScreenZoomTest {
                 ImagePreviewScreen(
                     items = items,
                     recentEmojis = emptyList(),
-                    defaultIsHd = false,
+                    defaultQuality = ImageQuality.STANDARD,
                     onEmojiUsed = {},
                     onSend = { sent = it },
                     onDownload = {},

@@ -2,6 +2,7 @@ package com.firestream.chat.ui.chat
 
 import android.net.Uri
 import androidx.compose.runtime.saveable.SaverScope
+import com.firestream.chat.domain.model.ImageQuality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,7 +116,7 @@ class PendingMediaTest {
         assertEquals(2, restored.size)
         assertEquals("content://pick/1", restored[0].originalUri.toString())
         assertEquals("hello", restored[0].caption)
-        assertNull(restored[0].isHd)
+        assertNull(restored[0].imageQuality)
         assertEquals(emptyList<String>(), restored[0].editHistory)
         assertEquals(0, restored[0].editCursor)
         assertTrue(restored[1].isVideo)
@@ -128,7 +129,7 @@ class PendingMediaTest {
                 originalUri = uri("content://pick/1"),
                 mimeType = "image/jpeg",
                 caption = "after three edits",
-                isHd = true,
+                imageQuality = ImageQuality.HIGH,
                 editHistory = listOf(
                     "file:///edits/a.jpg",
                     "file:///edits/b.jpg",
@@ -143,7 +144,7 @@ class PendingMediaTest {
         assertEquals("file:///edits/b.jpg", restored.editHistory[1])
         assertEquals(2, restored.editCursor)
         assertEquals("file:///edits/b.jpg", restored.uri.toString())
-        assertEquals(true, restored.isHd)
+        assertEquals(ImageQuality.HIGH, restored.imageQuality)
     }
 
     @Test
@@ -189,17 +190,19 @@ class PendingMediaTest {
     }
 
     @Test
-    fun `saver round-trips all three isHd states`() {
+    fun `saver round-trips all four imageQuality states`() {
         val items = listOf(
-            PendingMedia(uri("content://pick/1"), "image/jpeg", isHd = null),
-            PendingMedia(uri("content://pick/2"), "image/jpeg", isHd = true),
-            PendingMedia(uri("content://pick/3"), "image/jpeg", isHd = false),
+            PendingMedia(uri("content://pick/1"), "image/jpeg", imageQuality = null),
+            PendingMedia(uri("content://pick/2"), "image/jpeg", imageQuality = ImageQuality.STANDARD),
+            PendingMedia(uri("content://pick/3"), "image/jpeg", imageQuality = ImageQuality.HIGH),
+            PendingMedia(uri("content://pick/4"), "image/jpeg", imageQuality = ImageQuality.ORIGINAL),
         )
         val restored = roundTrip(items)
 
-        assertNull(restored[0].isHd)
-        assertEquals(true, restored[1].isHd)
-        assertEquals(false, restored[2].isHd)
+        assertNull(restored[0].imageQuality)
+        assertEquals(ImageQuality.STANDARD, restored[1].imageQuality)
+        assertEquals(ImageQuality.HIGH, restored[2].imageQuality)
+        assertEquals(ImageQuality.ORIGINAL, restored[3].imageQuality)
     }
 
     @Test

@@ -69,7 +69,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun stickerDao(): StickerDao
 
     companion object {
-        const val CURRENT_VERSION = 36
+        const val CURRENT_VERSION = 37
 
         /** Pre-v35 versions allowed to upgrade destructively. Installs at v35 or newer keep their decrypted history. */
         val LEGACY_DESTRUCTIVE_VERSIONS: IntArray = (1..34).toList().toIntArray()
@@ -86,11 +86,18 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_36_37 = object : Migration(36, 37) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN outboxImageQuality TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN outboxIncludeMetadata INTEGER")
+            }
+        }
+
         /**
          * Explicit migrations from v35 onward. Legacy pre-v35 installs upgrade via
          * [LEGACY_DESTRUCTIVE_VERSIONS] (Room forbids overlapping migration
          * endpoints with fallbackToDestructiveMigrationFrom).
          */
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_35_36)
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_35_36, MIGRATION_36_37)
     }
 }

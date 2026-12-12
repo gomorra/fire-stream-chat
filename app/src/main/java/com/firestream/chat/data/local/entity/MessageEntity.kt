@@ -56,6 +56,10 @@ data class MessageEntity(
     /** Pipeline runs started for this row; above 0, an earlier write may already have landed. */
     @ColumnInfo(defaultValue = "0")
     val outboxAttempts: Int = 0,
+    /** Resolved [com.firestream.chat.domain.model.ImageQuality] name at compose time for IMAGE outbox sends. */
+    val outboxImageQuality: String? = null,
+    /** Resolved `includePhotoMetadata` snapshot at compose time for IMAGE outbox sends. */
+    val outboxIncludeMetadata: Boolean? = null,
 ) : MessageColumns by record {
 
     fun toDomain(): Message = record.toDomain(
@@ -78,8 +82,16 @@ data class MessageEntity(
         )
 
         /** The optimistic row of a send the outbox will deliver, with the target it encrypts for. */
-        fun outbox(message: Message, target: SendTarget) =
-            fromDomain(message).copy(outboxRecipientId = target.column)
+        fun outbox(
+            message: Message,
+            target: SendTarget,
+            outboxImageQuality: String? = null,
+            outboxIncludeMetadata: Boolean? = null,
+        ) = fromDomain(message).copy(
+            outboxRecipientId = target.column,
+            outboxImageQuality = outboxImageQuality,
+            outboxIncludeMetadata = outboxIncludeMetadata,
+        )
     }
 }
 

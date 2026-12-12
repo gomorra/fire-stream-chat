@@ -2,6 +2,19 @@
 
 All notable changes to FireStream Chat. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); each section is headed by the SemVer `versionName` shipped on that merge day (e.g. `## [1.2.3] — 2026-04-24`). Bump rule: `feat:` → minor, `fix:` → patch, `feat!:` / `BREAKING CHANGE:` → major. `versionCode` is derived from `git rev-list --count HEAD`.
 
+## [UNRELEASED] [2.4.0] — 2026-12-12
+
+### Added
+
+- **Honest media download controls & determinate progress.** Encrypted images and videos waiting on Wi-Fi or manual download now show a **Download** pill with the formatted file size (or `"Download"` when size is unknown) instead of an indefinite spinner, transition to a live determinate progress ring while transferring (preserving progress across HTTP `Range` resumes), and offer a **Tap to retry** overlay (plus a snackbar on manual tap failure) when a download fails.
+- **Instant blurred inline image previews.** 1:1 E2EE image sends embed a tiny (≤ 64 px, ≤ 3 KiB) WebP preview inside the encrypted `MessageEnvelope`, so recipients see a blurred preview of the photo immediately upon message delivery before tapping to download the full image.
+- **Include Photo Metadata toggle.** Added a privacy setting (*Settings → Storage → Include Photo Metadata*, default OFF) that losslessly strips EXIF, XMP, IPTC, and comment metadata from `Original` JPEG and PNG photos while preserving image orientation and ICC color profiles (containers without lossless stripping fall back safely to `High` re-encoding).
+
+### Changed
+
+- **Faster, resumable cellular media delivery.** Removed blocking remote Signal pre-key counts and uncached identity lookups from chat open, send, and push paths; added HTTP `Range` resume for encrypted downloads with single-pass streaming decryption into MediaStore, newest-first backfill ordering with bounded concurrency, upload concurrency limiting for multi-photo batches, and non-blocking *Keep Original Images* local copying.
+- **Three-tier Image Quality (`Standard`, `High`, `Original`).** Replaced *Send Images in Full Quality* with a three-tier **Image Quality** setting (`Standard` 1600 px q80, `High` 4096 px q90, `Original` true original bytes without JPEG q100 bloat) and added a per-photo quality picker in the send preview screen.
+
 ## [2.3.0] — 2026-11-30
 
 ### Added

@@ -1,5 +1,6 @@
 package com.firestream.chat.test.fakes
 
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.ListDiff
 import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
@@ -47,6 +48,9 @@ internal class FakeMessageRepository : MessageRepository {
     /** The message id of every retry that reached the repository. */
     val retryCalls: MutableList<String> = mutableListOf()
     val ensureLocalCopiesCalls: MutableList<String> = mutableListOf()
+    data class DownloadMediaCall(val message: Message, val forceRestart: Boolean)
+    val downloadMediaCalls: MutableList<DownloadMediaCall> = mutableListOf()
+    var downloadMediaHandler: (suspend (Message, Boolean) -> Result<String>)? = null
     var lastSentMessage: Message? = null
     var lastSentMimeType: String? = null
 
@@ -63,7 +67,7 @@ internal class FakeMessageRepository : MessageRepository {
         val mimeType: String,
         val caption: String,
         /** null = "follow the global preference"; see MessageRepository.sendMediaMessage. */
-        val isHd: Boolean? = null,
+        val imageQuality: ImageQuality? = null,
         val fileName: String? = null,
     )
 
@@ -84,6 +88,8 @@ internal class FakeMessageRepository : MessageRepository {
         markAsDeliveredCalls.clear()
         retryCalls.clear()
         ensureLocalCopiesCalls.clear()
+        downloadMediaCalls.clear()
+        downloadMediaHandler = null
         lastSentMessage = null
         lastSentMimeType = null
         lastSearchFilter = null
@@ -121,7 +127,10 @@ internal class FakeMessageRepository : MessageRepository {
 
     override suspend fun ensureLocalFile(message: Message): Result<String> = ensureLocalFileResult(message)
 
-    override suspend fun downloadMedia(message: Message, forceRestart: Boolean): Result<String> = ensureLocalFileResult(message)
+    override suspend fun downloadMedia(message: Message, forceRestart: Boolean): Result<String> {
+        downloadMediaCalls += DownloadMediaCall(message, forceRestart)
+        return downloadMediaHandler?.invoke(message, forceRestart) ?: ensureLocalFileResult(message)
+    }
 
     override fun getCallLog(): Flow<List<Message>> = emptyFlow()
 
@@ -197,14 +206,14 @@ internal class FakeMessageRepository : MessageRepository {
         uri: String,
         mimeType: String,
         caption: String,
-        isHd: Boolean?,
+        imageQuality: ImageQuality?,
         fileName: String?,
     ): Result<Message> {
         consumeFailure()?.let { return it }
         val msg = Message(id = UUID.randomUUID().toString(), chatId = chatId, content = caption)
         lastSentMessage = msg
         lastSentMimeType = mimeType
-        sentMedia += SentMedia(chatId, uri, mimeType, caption, isHd, fileName)
+        sentMedia += SentMedia(chatId, uri, mimeType, caption, imageQuality, fileName)
         return Result.success(msg)
     }
 

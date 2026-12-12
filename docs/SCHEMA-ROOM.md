@@ -13,7 +13,7 @@ Both databases export their schemas under `app/schemas/` and register explicit `
 
 **`messages` is two halves (version 28).** `MessageEntity` embeds a `MessageRecord` — every column the backend or decrypted `MessageEnvelope` holds — and keeps the local-only columns beside it: `localUri`, `localThumbUri`, `isStarred`, and the outbox bookkeeping below. `MessageRecord` doubles as Room's partial entity for the table: a snapshot, a sync, an edit echo or a poll vote is `MessageDao.upsertRecord`, which inserts the row when it is new and otherwise overwrites exactly the record's columns, so the local ones survive without being copied across. The local columns change only through column updates, the outbox insert of an own send (`MessageDao.insertOutbox`) and the SENT transaction (`MessageDao.markSent`). `isStarred` and `outboxAttempts` carry `DEFAULT 0` so a partial insert can omit them.
 
-**Encrypted media columns (AppDatabase v36, `MIGRATION_35_36`).** `MessageRecord` carries six nullable Base64 columns for chunked AES-256-GCM media decryption (`mediaKey`, `mediaIv`, `mediaSha256`, `thumbKey`, `thumbIv`, `thumbSha256`). They are populated from the decrypted v1 `MessageEnvelope` (or on upload in `OutboxSender`) and remain `NULL` for legacy plaintext or group media. `localThumbUri` sits beside `localUri` on `MessageEntity` (local-only, never wiped by `upsertRecord`) and caches decrypted video thumbnails under `filesDir/thumbs/{messageId}.jpg`.
+**Encrypted media columns (AppDatabase v36, `MIGRATION_35_36`).** `MessageRecord` carries six nullable Base64 columns for chunked AES-256-GCM media decryption (`mediaKey`, `mediaIv`, `mediaSha256`, `thumbKey`, `thumbIv`, `thumbSha256`). They are populated from the decrypted v1 `MessageEnvelope` (or on upload in `OutboxSender`) and remain `NULL` for legacy plaintext or group media. `localThumbUri` sits beside `localUri` on `MessageEntity` (local-only, never wiped by `upsertRecord`) and caches decrypted video thumbnails and inline image previews (`thumb.inline`, ≤ 3 KiB sent / ≤ 8 KiB received) under `filesDir/thumbs/{messageId}.jpg`.
 
 **Rotating pre-key metadata (SignalDatabase v2, `MIGRATION_1_2`).** `signal_identity` adds `nextPreKeyId` (default `2`, monotonic so deleted pre-key IDs are never reused) and `bundlePublished` (default `0`, forcing v1→v2 upgrades to republish the subcollection-backed key bundle). `signal_prekeys` adds `uploaded` (default `1`) to track which local one-time pre-keys have been published to Firestore.
 
@@ -25,6 +25,8 @@ Both databases export their schemas under `app/schemas/` and register explicit `
 | `outboxCiphertext`, `outboxSignalType` | The Signal ciphertext of `content`, encrypted on the first attempt that reaches the write and reused by every later one |
 | `outboxPeerIdentity` | The peer identity key that ciphertext was encrypted for; a later attempt reuses the bytes only while the peer still publishes it (`SignalManager.isCurrentIdentity`), and encrypts again after a re-registration |
 | `outboxAttempts` | Pipeline runs started for the row; above 0 an earlier write may have landed, so the next write is create-if-absent |
+| `outboxImageQuality` | Resolved `ImageQuality` name captured at compose time for queued `IMAGE` sends (`AppDatabase` v37, `MIGRATION_36_37`), cleared by `MessageDao.clearOutbox()` |
+| `outboxIncludeMetadata` | Snapshot of `includePhotoMetadata` captured at compose time for queued `IMAGE` sends (`AppDatabase` v37, `MIGRATION_36_37`), cleared by `MessageDao.clearOutbox()` |
 
 From `AppDatabase` v35 and `SignalDatabase` v1 onward, every version bump ships an explicit `Migration` and test in `AppDatabaseMigrationTest`. The current version is `CURRENT_VERSION` in `AppDatabase.kt` / `SignalDatabase.kt`.
 
@@ -149,6 +151,8 @@ erDiagram
         Int outboxSignalType
         String outboxPeerIdentity
         Int outboxAttempts
+        String outboxImageQuality
+        Boolean outboxIncludeMetadata
     }
 
     contacts {

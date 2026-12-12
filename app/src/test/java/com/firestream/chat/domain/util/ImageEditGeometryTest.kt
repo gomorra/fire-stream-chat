@@ -1,5 +1,6 @@
 package com.firestream.chat.domain.util
 
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.ImageEditGeometry.cappedSize
 import com.firestream.chat.domain.util.ImageEditGeometry.cropRect
 import com.firestream.chat.domain.util.ImageEditGeometry.estimatedDimensions
@@ -127,30 +128,34 @@ class ImageEditGeometryTest {
     }
 
     @Test
-    fun `an HD send keeps the source resolution and a standard send caps it`() {
-        // The cap is passed in, not referenced: it is ImageCompressor's number
-        // and domain cannot import the data layer.
+    fun `Standard caps at 1600, High caps at 4096, Original keeps source dimensions`() {
         val standard = 1600
-        assertEquals(4000 to 3000, estimatedDimensions(4000, 3000, hd = true, standardMaxDimension = standard))
-        assertEquals(1600 to 1200, estimatedDimensions(4000, 3000, hd = false, standardMaxDimension = standard))
-        assertEquals(800 to 600, estimatedDimensions(800, 600, hd = false, standardMaxDimension = standard))
-        assertEquals(0 to 0, estimatedDimensions(0, 0, hd = false, standardMaxDimension = standard))
+        assertEquals(6000 to 4000, estimatedDimensions(6000, 4000, ImageQuality.ORIGINAL, standardMaxDimension = standard))
+        assertEquals(4096 to 2731, estimatedDimensions(6000, 4000, ImageQuality.HIGH, standardMaxDimension = standard))
+        assertEquals(4000 to 3000, estimatedDimensions(4000, 3000, ImageQuality.HIGH, standardMaxDimension = standard))
+        assertEquals(1600 to 1200, estimatedDimensions(4000, 3000, ImageQuality.STANDARD, standardMaxDimension = standard))
+        assertEquals(800 to 600, estimatedDimensions(800, 600, ImageQuality.STANDARD, standardMaxDimension = standard))
+        assertEquals(0 to 0, estimatedDimensions(0, 0, ImageQuality.STANDARD, standardMaxDimension = standard))
     }
 
     @Test
-    fun `a standard estimate is smaller than an HD one for the same source`() {
-        val hd = ImageEditGeometry.estimatedSize(4000, 2000, sourceBytes = 2_000_000, hd = true, standardMaxDimension = 1600)
-        val standard = ImageEditGeometry.estimatedSize(4000, 2000, sourceBytes = 2_000_000, hd = false, standardMaxDimension = 1600)
+    fun `Standard is smaller than High and Original keeps exact sourceBytes`() {
+        val high = ImageEditGeometry.estimatedSize(4000, 2000, sourceBytes = 2_000_000, quality = ImageQuality.HIGH, standardMaxDimension = 1600)
+        val standard = ImageEditGeometry.estimatedSize(4000, 2000, sourceBytes = 2_000_000, quality = ImageQuality.STANDARD, standardMaxDimension = 1600)
+        val original = ImageEditGeometry.estimatedSize(4000, 2000, sourceBytes = 2_000_000, quality = ImageQuality.ORIGINAL, standardMaxDimension = 1600)
 
-        assertEquals(4000, hd.width)
+        assertEquals(4000, high.width)
         assertEquals(1600, standard.width)
-        assertTrue(hd.bytes > standard.bytes)
+        assertEquals(4000, original.width)
+        assertEquals(2_000_000L, original.bytes)
+        assertTrue(high.bytes > standard.bytes)
+        assertTrue(high.bytes < original.bytes)
         assertTrue(standard.bytes > 0)
     }
 
     @Test
     fun `a degenerate source estimates nothing rather than dividing by zero`() {
-        val estimate = ImageEditGeometry.estimatedSize(0, 0, sourceBytes = 0, hd = false, standardMaxDimension = 1600)
+        val estimate = ImageEditGeometry.estimatedSize(0, 0, sourceBytes = 0, quality = ImageQuality.STANDARD, standardMaxDimension = 1600)
 
         assertEquals(0, estimate.width)
         assertEquals(0L, estimate.bytes)
@@ -265,13 +270,13 @@ class ImageEditGeometryTest {
             width = source.width,
             height = source.height,
             sourceBytes = source.bytes,
-            hd = true,
+            quality = ImageQuality.HIGH,
             standardMaxDimension = 1600,
         )
 
         assertEquals(
             viaEstimate.bytes,
-            ImageEditGeometry.estimatedBytes(source.width, source.height, source, hd = true),
+            ImageEditGeometry.estimatedBytes(source.width, source.height, source, quality = ImageQuality.HIGH),
         )
     }
 
@@ -279,19 +284,19 @@ class ImageEditGeometryTest {
     fun `a smaller output is priced smaller, and an unmeasurable one at nothing`() {
         val source = SourceImage(4000, 3000, bytes = 2_400_000)
 
-        val large = ImageEditGeometry.estimatedBytes(2048, 1536, source, hd = false)
-        val small = ImageEditGeometry.estimatedBytes(720, 540, source, hd = false)
+        val large = ImageEditGeometry.estimatedBytes(2048, 1536, source, quality = ImageQuality.STANDARD)
+        val small = ImageEditGeometry.estimatedBytes(720, 540, source, quality = ImageQuality.STANDARD)
 
         assertTrue(large > small)
         assertTrue(small > 0)
-        assertEquals(0L, ImageEditGeometry.estimatedBytes(0, 0, source, hd = false))
-        assertEquals(0L, ImageEditGeometry.estimatedBytes(100, 100, SourceImage(0, 0, 0), hd = false))
+        assertEquals(0L, ImageEditGeometry.estimatedBytes(0, 0, source, quality = ImageQuality.STANDARD))
+        assertEquals(0L, ImageEditGeometry.estimatedBytes(100, 100, SourceImage(0, 0, 0), quality = ImageQuality.STANDARD))
     }
 
     @Test
     fun `a source with no reported size is still priced as a photo`() {
         // A provider that withholds the size must not make the row read "0 KB".
-        val bytes = ImageEditGeometry.estimatedBytes(1600, 1200, SourceImage(4000, 3000, 0), hd = false)
+        val bytes = ImageEditGeometry.estimatedBytes(1600, 1200, SourceImage(4000, 3000, 0), quality = ImageQuality.STANDARD)
 
         assertTrue(bytes > 0)
     }

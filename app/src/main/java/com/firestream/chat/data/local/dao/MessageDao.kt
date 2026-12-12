@@ -127,7 +127,8 @@ interface MessageDao {
     @Query(
         """
         UPDATE messages SET outboxRecipientId = NULL, outboxCiphertext = NULL, outboxSignalType = NULL,
-            outboxPeerIdentity = NULL, outboxAttempts = 0
+            outboxPeerIdentity = NULL, outboxAttempts = 0,
+            outboxImageQuality = NULL, outboxIncludeMetadata = NULL
         WHERE id = :messageId
         """
     )
@@ -237,7 +238,8 @@ interface MessageDao {
             mediaThumbnailUrl = :mediaThumbnailUrl, mediaUrl = :mediaUrl,
             mediaKey = :mediaKey, mediaIv = :mediaIv, mediaSha256 = :mediaSha256,
             thumbKey = :thumbKey, thumbIv = :thumbIv, thumbSha256 = :thumbSha256,
-            fileSize = COALESCE(:fileSize, fileSize)
+            fileSize = COALESCE(:fileSize, fileSize),
+            mimeType = COALESCE(:mimeType, mimeType)
         WHERE id = :messageId
         """
     )
@@ -257,6 +259,7 @@ interface MessageDao {
         thumbIv: String? = null,
         thumbSha256: String? = null,
         fileSize: Long? = null,
+        mimeType: String? = null,
     )
 
     @Query("UPDATE messages SET isPinned = :pinned WHERE id = :messageId")

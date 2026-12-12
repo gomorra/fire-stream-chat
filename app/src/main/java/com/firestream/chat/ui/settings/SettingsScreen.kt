@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
@@ -71,6 +72,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -108,6 +110,7 @@ import com.firestream.chat.data.local.NotificationSound
 import com.firestream.chat.data.local.VideoQualityOption
 import com.firestream.chat.data.util.ChangelogParser
 import com.firestream.chat.data.util.ChangelogVersion
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.ui.components.UserAvatar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -132,6 +135,7 @@ fun SettingsScreen(
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showSoundPicker by remember { mutableStateOf(false) }
     var showAutoDownloadPicker by remember { mutableStateOf(false) }
+    var showImageQualityPicker by remember { mutableStateOf(false) }
     var showVideoQualityPicker by remember { mutableStateOf(false) }
     var showDictationLanguagePicker by remember { mutableStateOf(false) }
     var showChatFontSizePicker by remember { mutableStateOf(false) }
@@ -438,20 +442,22 @@ fun SettingsScreen(
                 onClick = onStickersClick
             )
 
-            SettingsToggleItem(
-                icon = Icons.Default.Hd,
-                title = "Send Images in Full Quality",
-                subtitle = "Send images without compression (larger file size)",
-                checked = uiState.sendImagesFullQuality,
-                onCheckedChange = { viewModel.setSendImagesFullQuality(it) }
+            ImageQualityRow(
+                quality = uiState.imageQuality,
+                onClick = { showImageQualityPicker = true }
             )
 
             SettingsToggleItem(
                 icon = Icons.Default.PhotoLibrary,
                 title = "Keep Original Images",
-                subtitle = "Your copy of every image you send stays untouched; recipients get the quality chosen with HD",
+                subtitle = "Your local copy stays untouched regardless of the send quality",
                 checked = uiState.keepOriginalImages,
                 onCheckedChange = { viewModel.setKeepOriginalImages(it) }
+            )
+
+            IncludePhotoMetadataRow(
+                checked = uiState.includePhotoMetadata,
+                onCheckedChange = { viewModel.setIncludePhotoMetadata(it) }
             )
 
             val videoQualityLabel = when (uiState.videoQuality) {
@@ -615,6 +621,17 @@ fun SettingsScreen(
                 showAutoDownloadPicker = false
             },
             onDismiss = { showAutoDownloadPicker = false }
+        )
+    }
+
+    if (showImageQualityPicker) {
+        ImageQualityPickerDialog(
+            currentQuality = uiState.imageQuality,
+            onSelect = { quality ->
+                viewModel.setImageQuality(quality)
+                showImageQualityPicker = false
+            },
+            onDismiss = { showImageQualityPicker = false }
         )
     }
 
@@ -893,6 +910,7 @@ private fun SettingsItem(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     tintError: Boolean = false,
     onLongClick: (() -> Unit)? = null
 ) {
@@ -903,7 +921,7 @@ private fun SettingsItem(
         },
         supportingContent = { Text(subtitle, style = MaterialTheme.typography.bodySmall) },
         leadingContent = { Icon(icon, contentDescription = null, tint = tint) },
-        modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
     )
 }
 
@@ -1009,7 +1027,8 @@ private fun SettingsToggleItem(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     ListItem(
         headlineContent = { Text(title) },
@@ -1018,7 +1037,7 @@ private fun SettingsToggleItem(
         trailingContent = {
             Switch(checked = checked, onCheckedChange = onCheckedChange)
         },
-        modifier = Modifier.clickable { onCheckedChange(!checked) }
+        modifier = modifier.clickable { onCheckedChange(!checked) }
     )
 }
 
@@ -1221,6 +1240,95 @@ private fun AutoDownloadPickerDialog(
                             color = if (option == currentOption) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurface
                         )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+internal fun ImageQualityRow(
+    quality: ImageQuality,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = when (quality) {
+        ImageQuality.STANDARD -> "Standard (recommended)"
+        ImageQuality.HIGH -> "High"
+        ImageQuality.ORIGINAL -> "Original"
+    }
+    SettingsItem(
+        icon = Icons.Default.Hd,
+        title = "Image Quality",
+        subtitle = label,
+        onClick = onClick,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun IncludePhotoMetadataRow(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SettingsToggleItem(
+        icon = Icons.Default.CameraAlt,
+        title = "Include Photo Metadata",
+        subtitle = "Keep camera info and GPS location (EXIF) when sending Original images",
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun ImageQualityPickerDialog(
+    currentQuality: ImageQuality,
+    onSelect: (ImageQuality) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Image Quality") },
+        text = {
+            Column {
+                ImageQuality.entries.forEach { quality ->
+                    val (title, subtitle) = when (quality) {
+                        ImageQuality.STANDARD -> "Standard" to "Faster to send, smaller file (recommended)"
+                        ImageQuality.HIGH -> "High" to "Light compression, minimal quality loss"
+                        ImageQuality.ORIGINAL -> "Original" to "Full original file without re-compression"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(quality) }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = quality == currentQuality,
+                            onClick = null
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (quality == currentQuality) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

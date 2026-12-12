@@ -29,8 +29,8 @@
 //   OutboxScheduler (enqueue / retryNow), OutboxFiles (staging), OutboxSender
 //   (uploadProgress only), MessageWriter (the broadcast fan-out's direct write),
 //   SendClock (every send's timestamp), SignalManager (decrypt path),
-//   VideoTranscoder (pre-insert limit guard), PreferencesDataStore (HD default,
-//   AutoDownloadOption), MediaFileManager, ConnectivityManager (WiFi-only download check),
+//   VideoTranscoder (pre-insert limit guard), PreferencesDataStore (ImageQuality,
+//   includePhotoMetadata, AutoDownloadOption), MediaFileManager, ConnectivityManager (WiFi-only download check),
 //   ActiveChatTracker (a push reconcile yields to the open chat's listener),
 //   MediaBackfillScheduler (the failed-download retry), StickerDao and
 //   StickerFiles (the library row and file a sticker send points at; a received
@@ -100,6 +100,7 @@ import com.firestream.chat.data.util.resultOf
 import com.firestream.chat.data.util.rethrowIfCancellation
 import com.firestream.chat.data.worker.MediaBackfillScheduler
 import com.firestream.chat.domain.model.ChatNotReadyException
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.ListDiff
 import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.MediaLimitException
@@ -363,8 +364,18 @@ class MessageRepositoryImpl @Inject constructor(
         }
 
     /** Text, media, voice, location, sticker and GIF: resolve the target, record it on the row, queue. */
-    private suspend fun queueSend(message: Message, mimeType: String? = null): Message {
-        val row = MessageEntity.outbox(message, sendTargetFor(message.chatId, message.senderId))
+    private suspend fun queueSend(
+        message: Message,
+        mimeType: String? = null,
+        outboxImageQuality: String? = null,
+        outboxIncludeMetadata: Boolean? = null,
+    ): Message {
+        val row = MessageEntity.outbox(
+            message = message,
+            target = sendTargetFor(message.chatId, message.senderId),
+            outboxImageQuality = outboxImageQuality,
+            outboxIncludeMetadata = outboxIncludeMetadata,
+        )
         messageDao.insertOutbox(row)
         return enqueueSend(row, mimeType)
     }
@@ -870,9 +881,9 @@ class MessageRepositoryImpl @Inject constructor(
     /**
      * Send a media (image / video / document) message to a chat.
      *
-     * @param isHd per-image override from the send preview; `null` falls back to
-     *   the global preference, so a caller that never offers the choice — the
-     *   share sheet, a retry — behaves exactly as it did before per-image HD.
+     * @param imageQuality per-image override from the send preview; `null` falls
+     *   back to the global preference, so a caller that never offers the choice —
+     *   the share sheet, a retry — behaves consistently with Settings.
      *
      * An `image/gif` goes out as a `GIF` message, bytes untouched: the image
      * route would re-encode it to one still JPEG. That covers the gallery and
@@ -884,7 +895,7 @@ class MessageRepositoryImpl @Inject constructor(
         uri: String,
         mimeType: String,
         caption: String,
-        isHd: Boolean?,
+        imageQuality: ImageQuality?,
         fileName: String?,
     ): Result<Message> = if (mimeType.equals(GIF_MIME_TYPE, ignoreCase = true)) {
         sendGifMessage(chatId, uri, GIF_MIME_TYPE, caption)
@@ -899,13 +910,19 @@ class MessageRepositoryImpl @Inject constructor(
             isVideo -> MessageType.VIDEO
             else -> MessageType.DOCUMENT
         }
-        // Resolved onto the row: it renders the HD badge and is what OutboxSender
-        // compresses by, so badge and bytes cannot disagree.
-        val sendAsHd = if (isImage) {
-            isHd ?: preferencesDataStore.sendImagesFullQualityFlow.first()
+        // Resolved onto the row at compose time: `isHd` drives the HD badge and
+        // `outboxImageQuality` / `outboxIncludeMetadata` survive offline queuing,
+        // process death, and setting changes before retry.
+        val resolvedQuality: ImageQuality?
+        val includeMetadata: Boolean?
+        if (isImage) {
+            resolvedQuality = imageQuality ?: preferencesDataStore.imageQualityFlow.first()
+            includeMetadata = preferencesDataStore.includePhotoMetadataFlow.first()
         } else {
-            false
+            resolvedQuality = null
+            includeMetadata = null
         }
+        val sendAsHd = resolvedQuality?.isHdBadge ?: false
 
         // Guard BEFORE the optimistic insert: reject over-limit videos so no dead
         // SENDING row is left behind. MediaLimitException maps to AppError.Validation.
@@ -943,7 +960,12 @@ class MessageRepositoryImpl @Inject constructor(
             fileSize = document?.size,
             mimeType = mimeType.takeIf { document != null },
         )
-        queueSend(placeholder, mimeType)
+        queueSend(
+            message = placeholder,
+            mimeType = mimeType,
+            outboxImageQuality = resolvedQuality?.name,
+            outboxIncludeMetadata = includeMetadata,
+        )
     }
 
     /**

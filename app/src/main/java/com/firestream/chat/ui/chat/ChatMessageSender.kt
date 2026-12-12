@@ -155,7 +155,7 @@ internal class ChatMessageSender(
                     item.uri.toString(),
                     item.sendMimeType,
                     item.caption,
-                    item.isHd,
+                    item.imageQuality,
                 ).onFailure { e -> if (firstError == null) firstError = AppError.from(e) }
             }
             val error = firstError

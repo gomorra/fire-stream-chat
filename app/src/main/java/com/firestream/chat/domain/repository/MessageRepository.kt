@@ -1,5 +1,6 @@
 package com.firestream.chat.domain.repository
 
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.ListDiff
 import com.firestream.chat.domain.model.MediaDownloadState
 import com.firestream.chat.domain.model.Message
@@ -23,8 +24,8 @@ interface MessageRepository {
     suspend fun editMessage(chatId: String, messageId: String, newContent: String, emojiSizes: Map<Int, Float> = emptyMap()): Result<Unit>
     /**
      * @param uri URI string (e.g. `content://...` or `file://...`). Parsed in the data layer.
-     * @param isHd per-image quality override for images; `null` follows the
-     *   global "send images in HD" preference, which is what every caller that
+     * @param imageQuality per-image quality override for images; `null` follows the
+     *   global "Image Quality" preference, which is what every caller that
      *   does not offer the choice wants.
      */
     /**
@@ -36,7 +37,7 @@ interface MessageRepository {
         uri: String,
         mimeType: String,
         caption: String = "",
-        isHd: Boolean? = null,
+        imageQuality: ImageQuality? = null,
         fileName: String? = null,
     ): Result<Message>
     /**

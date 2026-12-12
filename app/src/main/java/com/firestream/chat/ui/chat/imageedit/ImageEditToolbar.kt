@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.ui.theme.FireOrange
 import com.firestream.chat.ui.theme.FsText
 import com.firestream.chat.ui.theme.FsTextMute
@@ -55,7 +56,7 @@ import com.firestream.chat.ui.theme.FsTextMute
  * The three editor entry points are nullable actions and render dimmed and
  * unclickable when null, which is how the phases stage in: Phase 1 wires HD and
  * download and leaves them dark until the screens behind them exist. A video
- * page passes `showEditTools = false` and a null [isHd] instead — neither
+ * page passes `showEditTools = false` and a null [imageQuality] instead — neither
  * applies to a video, and a dimmed control the feature will never light up is a
  * different statement from one that is merely not built yet.
  *
@@ -72,8 +73,8 @@ import com.firestream.chat.ui.theme.FsTextMute
 internal fun ImageEditActions(
     onDownload: () -> Unit,
     modifier: Modifier = Modifier,
-    isHd: Boolean? = null,
-    onToggleHd: () -> Unit = {},
+    imageQuality: ImageQuality? = null,
+    onToggleQuality: () -> Unit = {},
     showEditTools: Boolean = true,
     onAdjust: (() -> Unit)? = null,
     onOverlay: (() -> Unit)? = null,
@@ -88,7 +89,7 @@ internal fun ImageEditActions(
         horizontalArrangement = Arrangement.spacedBy((-4).dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (isHd != null) HdPill(isHd = isHd, onClick = onToggleHd)
+        if (imageQuality != null) QualityPill(quality = imageQuality, onClick = onToggleQuality)
         if (showEditTools) {
             ScrimCircleButton(Icons.Default.Crop, "Adjust", onAdjust)
             ScrimCircleButton(Icons.Outlined.EmojiEmotions, "Add stickers or text", onOverlay)
@@ -143,21 +144,30 @@ internal fun ImageEditHistory(
 }
 
 /**
- * The HD switch. A labelled pill rather than an icon because "HD" is the word
- * the badge on a sent message already uses, and because it carries a state the
- * user has to be able to read at a glance rather than infer from a tint.
+ * The quality pill: unlit `"HD"` for [ImageQuality.STANDARD], orange `"HD"` for
+ * [ImageQuality.HIGH], and orange `"ORIG"` for [ImageQuality.ORIGINAL].
  */
 @Composable
-private fun HdPill(isHd: Boolean, onClick: () -> Unit) {
+private fun QualityPill(quality: ImageQuality, onClick: () -> Unit) {
+    val active = quality.isHdBadge
+    val label = when (quality) {
+        ImageQuality.STANDARD, ImageQuality.HIGH -> "HD"
+        ImageQuality.ORIGINAL -> "ORIG"
+    }
+    val clickLabel = when (quality) {
+        ImageQuality.STANDARD -> "Image quality: Standard"
+        ImageQuality.HIGH -> "Image quality: High"
+        ImageQuality.ORIGINAL -> "Image quality: Original"
+    }
     ScrimPill(
-        onClickLabel = if (isHd) "Turn HD off" else "Turn HD on",
+        onClickLabel = clickLabel,
         onClick = onClick,
-        selected = isHd,
+        selected = active,
     ) {
         Text(
-            text = "HD",
+            text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (isHd) Color.White else FsText,
+            color = if (active) Color.White else FsText,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.5.sp,
         )

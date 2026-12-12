@@ -26,14 +26,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.util.SizeEstimate
 
 /**
- * Standard-vs-HD for the image currently on screen.
+ * 3-tier quality picker (`Standard`, `High`, `Original`) for the image currently on screen.
  *
- * Per-image, not global: picking a row sets `PendingMedia.isHd` for this item
+ * Per-image, not global: picking a row sets `PendingMedia.imageQuality` for this item
  * only, and the global Settings preference stays the fallback for every item
- * the user never touches (`docs/plans/image-editor.md` §2.5).
+ * the user never touches.
  *
  * The sizes are **estimates and say so**. Measuring them exactly would mean a
  * second full decode-and-encode of every image in the batch, which is precisely
@@ -50,18 +51,20 @@ import com.firestream.chat.domain.util.SizeEstimate
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HdQualitySheet(
-    isHd: Boolean,
-    estimate: suspend (hd: Boolean) -> SizeEstimate?,
-    onSelect: (Boolean) -> Unit,
+    selectedQuality: ImageQuality,
+    estimate: suspend (quality: ImageQuality) -> SizeEstimate?,
+    onSelect: (ImageQuality) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var standardEstimate by remember(estimate) { mutableStateOf<SizeEstimate?>(null) }
-    var hdEstimate by remember(estimate) { mutableStateOf<SizeEstimate?>(null) }
+    var highEstimate by remember(estimate) { mutableStateOf<SizeEstimate?>(null) }
+    var originalEstimate by remember(estimate) { mutableStateOf<SizeEstimate?>(null) }
 
     LaunchedEffect(estimate) {
-        standardEstimate = estimate(false)
-        hdEstimate = estimate(true)
+        standardEstimate = estimate(ImageQuality.STANDARD)
+        highEstimate = estimate(ImageQuality.HIGH)
+        originalEstimate = estimate(ImageQuality.ORIGINAL)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -86,17 +89,24 @@ internal fun HdQualitySheet(
 
             QualityRow(
                 title = "Standard",
-                subtitle = "Faster to send, smaller upload",
+                subtitle = "Faster to send, smaller file",
                 detail = standardEstimate?.let(::detailLine),
-                selected = !isHd,
-                onClick = { onSelect(false) },
+                selected = selectedQuality == ImageQuality.STANDARD,
+                onClick = { onSelect(ImageQuality.STANDARD) },
             )
             QualityRow(
-                title = "HD",
-                subtitle = "Full resolution, best detail",
-                detail = hdEstimate?.let(::detailLine),
-                selected = isHd,
-                onClick = { onSelect(true) },
+                title = "High",
+                subtitle = "Light compression, minimal quality loss",
+                detail = highEstimate?.let(::detailLine),
+                selected = selectedQuality == ImageQuality.HIGH,
+                onClick = { onSelect(ImageQuality.HIGH) },
+            )
+            QualityRow(
+                title = "Original",
+                subtitle = "Full original file without re-compression",
+                detail = originalEstimate?.let(::detailLine),
+                selected = selectedQuality == ImageQuality.ORIGINAL,
+                onClick = { onSelect(ImageQuality.ORIGINAL) },
             )
         }
     }

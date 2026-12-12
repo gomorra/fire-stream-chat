@@ -6,6 +6,7 @@ import com.firestream.chat.data.local.entity.MessageEntity
 import com.firestream.chat.data.remote.source.AuthSource
 import com.firestream.chat.data.util.DocumentFiles
 import com.firestream.chat.data.util.DocumentInfo
+import com.firestream.chat.domain.model.ImageQuality
 import com.firestream.chat.domain.model.MediaLimitException
 import com.firestream.chat.domain.model.MessageStatus
 import com.firestream.chat.domain.model.MessageType
@@ -46,7 +47,8 @@ class MessageRepositoryDocumentSendTest {
         coEvery { messageDao.insertOutbox(any()) } answers { inserted += firstArg<MessageEntity>() }
         coEvery { documentFiles.describe("content://pick/report") } returns DocumentInfo("Report 2026.pdf", 48_213L)
         val preferences = mockk<PreferencesDataStore>(relaxed = true) {
-            every { sendImagesFullQualityFlow } returns flowOf(false)
+            every { imageQualityFlow } returns flowOf(ImageQuality.STANDARD)
+            every { includePhotoMetadataFlow } returns flowOf(false)
         }
         repository = messageRepository(
             messageDao = messageDao,
@@ -58,7 +60,7 @@ class MessageRepositoryDocumentSendTest {
 
     @Test
     fun `a picked document is queued with its name, size and type, and the caption stays the caption`() = runTest {
-        repository.sendMediaMessage("chat1", "content://pick/report", "application/pdf", caption = "for Monday", isHd = null)
+        repository.sendMediaMessage("chat1", "content://pick/report", "application/pdf", caption = "for Monday", imageQuality = null)
 
         val row = inserted.single().toDomain()
         assertEquals(MessageType.DOCUMENT, row.type)
@@ -70,7 +72,7 @@ class MessageRepositoryDocumentSendTest {
 
     @Test
     fun `a photo carries no file fields and never asks for a description`() = runTest {
-        repository.sendMediaMessage("chat1", "content://pick/photo", "image/jpeg", caption = "", isHd = null)
+        repository.sendMediaMessage("chat1", "content://pick/photo", "image/jpeg", caption = "", imageQuality = null)
 
         val row = inserted.single().toDomain()
         assertNull(row.fileName)
@@ -83,7 +85,7 @@ class MessageRepositoryDocumentSendTest {
     fun `a document over the size limit is refused before any row is written`() = runTest {
         coEvery { documentFiles.describe("content://pick/huge") } returns DocumentInfo("backup.zip", MAX_DOCUMENT_BYTES + 1)
 
-        val result = repository.sendMediaMessage("chat1", "content://pick/huge", "application/zip", caption = "", isHd = null)
+        val result = repository.sendMediaMessage("chat1", "content://pick/huge", "application/zip", caption = "", imageQuality = null)
 
         assertTrue(result.exceptionOrNull() is MediaLimitException)
         assertTrue(inserted.isEmpty())
@@ -99,7 +101,7 @@ class MessageRepositoryDocumentSendTest {
         try {
             coEvery { documentFiles.describe(huge.absolutePath) } returns DocumentInfo("backup.bin", null)
 
-            val result = repository.sendMediaMessage("chat1", huge.absolutePath, "application/octet-stream", caption = "", isHd = null)
+            val result = repository.sendMediaMessage("chat1", huge.absolutePath, "application/octet-stream", caption = "", imageQuality = null)
 
             assertTrue(result.exceptionOrNull() is MediaLimitException)
             val id = inserted.single().id
